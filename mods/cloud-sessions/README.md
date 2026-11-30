@@ -23,6 +23,7 @@ Your Claude Code cloud sessions at a glance: which need you, which are working, 
 - **Hidden:** `archived` sessions, and done or failed ones not updated for 2 days (`--max-age`).
 - **Cards:** each session is a card, bordered in its state's colour. Lines that have nothing to show are left out.
   - **Top border:** the key, glyph, title, state, time since the last update, and `●` while unread.
+  - **Issue:** the title of the issue the session works, in bold, up to 2 lines, less a leading `Spec:`. The issue number comes from the session title, such as `Drive spec 4269` or `#12`, and the repo from the session's repo; `gh issue view` looks it up once per issue while the pane runs. Left out when the title names no issue or `gh` fails.
   - **Headline:** for an approval, the tool from `external_metadata.pending_action`, its `display_tool_name` else `tool_name`. For a failure, the reason. Otherwise the turn's `status_detail`. Up to 2 lines.
   - **`→`** the turn's `needs_action`, in yellow.
   - **`↻`** the live `task_summary` while running.

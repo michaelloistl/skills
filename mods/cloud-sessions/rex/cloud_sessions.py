@@ -195,6 +195,7 @@ def rows(sessions, now, max_age_days=2.0):
         out.append({
             'id': s.get('id'),
             'title': s.get('title') or s.get('id') or '?',
+            'issue': '',
             'status': st,
             'group': group,
             'label': label,
@@ -226,6 +227,41 @@ def newly_needing(before, after):
     """Rows that need you now but didn't, or not in this state, last time."""
     seen = {(r['id'], r['status']) for r in before if r['group'] == 'needs'}
     return [r for r in after if r['group'] == 'needs' and (r['id'], r['status']) not in seen]
+
+
+# --- issue titles ------------------------------------------------------------
+
+ISSUE_REF = re.compile(r'(?:\bspec\s+#?|#)(\d+)\b', re.I)
+SPEC_PREFIX = re.compile(r'^\s*spec\s*:\s*', re.I)
+
+
+def issue_number(title):
+    """The issue a session works, from its title, such as "Drive spec 4269" or "Fix #12"."""
+    m = ISSUE_REF.search(title or '')
+    return int(m.group(1)) if m else None
+
+
+def gh_issue_title(repo, number):
+    out = subprocess.run(['gh', 'issue', 'view', str(number), '-R', repo, '--json', 'title', '-q', '.title'],
+                         capture_output=True, text=True, timeout=10)
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def add_issue_titles(items, cache, lookup=gh_issue_title):
+    """Set each row's `issue` to its issue's title, less a leading "Spec:". Titles are cached by
+    repo and number, failures too, so each issue is looked up once."""
+    for r in items:
+        number = issue_number(r['title'])
+        if number is None or not r['repo']:
+            continue
+        key = (r['repo'], number)
+        if key not in cache:
+            try:
+                cache[key] = SPEC_PREFIX.sub('', lookup(r['repo'], number) or '')
+            except (OSError, subprocess.SubprocessError):
+                cache[key] = ''
+        r['issue'] = cache[key]
+    return items
 
 
 # --- accounts and fetch ------------------------------------------------------
@@ -385,6 +421,8 @@ def card(i, r, width, hovered, tagged):
             row(prefix + piece, style)
             prefix = ' ' * len(prefix)
 
+    if r.get('issue'):
+        para(r['issue'], 2, C['bold'])
     if r['headline']:
         para(r['headline'], 2)
     if r['needs']:
@@ -484,6 +522,7 @@ def loop(args):
     sys.stdout.write('\033[2J\033[?25l\033[?1003h\033[?1006h')  # hide cursor, report clicks and motion (SGR)
     hover = None
     first = True
+    titles = {}
     try:
         while True:
             now = time.time()
@@ -493,6 +532,7 @@ def loop(args):
                 failed = {e.split(':', 1)[0] for e in errors}
                 new += [r for r in items if r.get('account') in failed]  # keep a failed account's last rows
                 new.sort(key=sort_key)
+                add_issue_titles(new, titles)
                 if not first and args.notify:
                     for r in newly_needing(items, new):
                         notify(r)
@@ -552,6 +592,7 @@ def main():
     if args.once or args.json:
         accounts = [account(d) for d in args.config_dir] if args.config_dir else default_accounts()
         items, errors = fetch_all(accounts, time.time(), args.max_age)
+        add_issue_titles(items, {})
         for e in errors or ([] if accounts else ['no Claude Code sign-in found']):
             print(f'cloud-sessions: {e}', file=sys.stderr)
         if errors and not items:

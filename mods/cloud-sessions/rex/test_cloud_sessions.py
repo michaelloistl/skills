@@ -115,6 +115,31 @@ class StateTest(unittest.TestCase):
         self.assertIsNone(c.state(session('a', 'archived')))
 
 
+class IssueTitleTest(unittest.TestCase):
+    def test_issue_number_from_the_session_title(self):
+        self.assertEqual(c.issue_number('Drive spec 4269'), 4269)
+        self.assertEqual(c.issue_number('Fix #12 crash'), 12)
+        self.assertIsNone(c.issue_number('Refactor menus'))
+
+    def test_rows_get_their_issue_title_once_per_issue(self):
+        repo = {'session_context': {'outcomes': [{'git_info': {'repo': 'org/app'}}]}}
+        items = c.rows([session('a', 'running', title='Drive spec 7', **repo),
+                        session('b', 'running', title='Drive spec 7', **repo),
+                        session('n', 'running', title='No issue', **repo)], NOW)
+        calls, cache = [], {}
+        lookup = lambda r, n: calls.append((r, n)) or 'Spec: Menus cascade'
+        c.add_issue_titles(items, cache, lookup)
+        c.add_issue_titles(items, cache, lookup)
+        self.assertEqual(calls, [('org/app', 7)])
+        self.assertEqual({r['id']: r['issue'] for r in items}, {'a': 'Menus cascade', 'b': 'Menus cascade', 'n': ''})
+
+    def test_a_failed_lookup_leaves_no_title(self):
+        items = c.rows([session('a', 'running', title='Drive spec 7',
+                                session_context={'outcomes': [{'git_info': {'repo': 'org/app'}}]})], NOW)
+        c.add_issue_titles(items, {}, lambda r, n: None)
+        self.assertEqual(items[0]['issue'], '')
+
+
 class CardTest(unittest.TestCase):
     SESSION = idle('s', 'review_ready', 'review_ready', needs='Approve the PR',
                    unread=True, connection_status='disconnected',
