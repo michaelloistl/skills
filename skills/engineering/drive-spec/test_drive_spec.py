@@ -2515,6 +2515,15 @@ class Cleanup(DispatcherCase):
         self.assertEqual(self.row()["step"], "review-pr")
         self.assertIn("`/review-fix-pr 101`, then `drive-spec qa 10`", self.run_ds("next", "10").stdout)
 
+    def test_a_plan_after_cleanup_fetches_only_updated_issues(self):
+        self.finish_slices()
+        self.run_ds("plan", "10")
+        self.assertEqual(self.run_ds("cleanup", "10").returncode, 0)
+        out = self.run_ds("plan", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("#12", out.stdout)
+        self.assertIn("since=", [c for c in self.gh_state()["calls"] if "/issues?state=all" in c][-1])
+
     def test_removes_worktrees_and_notes(self):
         self.finish_slices()
         stray = self.slice(12, "route")

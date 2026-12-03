@@ -29,7 +29,7 @@ FOLLOW_S = 5
 DISPATCH_S = 10
 PLAN_S = 60
 PLAN_RETRY_S = 10 * 60  # after a failed plan, such as GitHub's rate limit
-PLAN_TIMEOUT_S = 5 * 60  # after cleanup a plan lists every issue in the repo: over a minute in a large one
+PLAN_TIMEOUT_S = 5 * 60  # a plan with no issue cache lists every issue in the repo: over a minute in a large one
 STALE_AGENT_S = 5 * 60
 STALE_RUN_S = 10 * 60
 HOME = os.path.expanduser('~')
@@ -199,8 +199,8 @@ def slice_state(s, agent, landed):
 
 
 def plan_due(fetched, plan, failed, last, now):
-    """Whether to read the plan again. A plan whose slices are all closed cannot change, so it is read once: each
-    read lists every issue in the repo once cleanup has deleted the run's issue cache. A failed read waits longer."""
+    """Whether to read the plan again. A plan whose slices are all closed cannot change, so it is read once. A failed
+    read waits longer."""
     if not fetched:
         return True
     slices = (plan or {}).get('slices') or []

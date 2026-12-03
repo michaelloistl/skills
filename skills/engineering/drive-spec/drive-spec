@@ -351,16 +351,31 @@ def fold_issues(spec, known, issues):
             known.pop(i["number"], None)
 
 
+def kept_issue_cache(run):
+    """Where cleanup keeps the issue cache once the notes go, so a plan read after the run stays incremental."""
+    return run.common / "drive-spec" / "issues" / f"spec-{run.spec}.json"
+
+
+def issue_cache(run):
+    """The cache to write: the notes' while a run is on (`gate` has pinned its start), else the one cleanup kept.
+    None outside both, so a plan read of a spec never run leaves nothing behind."""
+    if (run.notes / "run.json").is_file():
+        return run.notes / "issues.json"
+    kept = kept_issue_cache(run)
+    return kept if kept.is_file() else None
+
+
 def read_issue_cache(run):
-    try:
-        data = json.loads((run.notes / "issues.json").read_text())
-        return {int(k): v for k, v in data["issues"].items()}, data["fetched_at"]
-    except (OSError, ValueError, KeyError):
-        return {}, None
+    for cache in (run.notes / "issues.json", kept_issue_cache(run)):
+        try:
+            data = json.loads(cache.read_text())
+            return {int(k): v for k, v in data["issues"].items()}, data["fetched_at"]
+        except (OSError, ValueError, KeyError):
+            continue
+    return {}, None
 
 
-def write_issue_cache(run, known, fetched_at):
-    cache = run.notes / "issues.json"
+def write_issue_cache(cache, known, fetched_at):
     tmp = cache.with_name(f".issues.{os.getpid()}.tmp")
     tmp.write_text(json.dumps({"fetched_at": fetched_at, "issues": known}))
     os.replace(tmp, cache)
@@ -368,26 +383,26 @@ def write_issue_cache(run, known, fetched_at):
 
 def spec_issues(run):
     """Every issue whose body names the spec. The first call lists them all; later calls ask only for issues updated
-    since the last one (minus a margin for clock skew) and fold them into a cache in the notes directory, kept only
-    while a run is on (`gate` has pinned its start), so a plan read outside a run leaves no notes behind. The list
+    since the last one (minus a margin for clock skew) and fold them into the cache (`issue_cache`). The list
     endpoint's `since` is exact, unlike search, so an issue written seconds ago is still found."""
     known, since = read_issue_cache(run)
     begun = datetime.now(timezone.utc).timestamp() - CACHE_SKEW_SECONDS
     query = f"repos/{run.repo}/issues?state=all&per_page=100" + (f"&since={since}" if since else "")
     fold_issues(run.spec, known, json_lines(gh("--paginate", query, "--jq", f".[] | {ISSUE_JQ}")))
-    if not (run.notes / "run.json").is_file():
-        return list(known.values())
-    write_issue_cache(run, known, datetime.fromtimestamp(begun, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    cache = issue_cache(run)
+    if cache:
+        write_issue_cache(cache, known, datetime.fromtimestamp(begun, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     return list(known.values())
 
 
 def remember_issue(run, issue):
     """Folds an issue this run just wrote into the cache, so the next plan sees the write before the list does."""
     known, since = read_issue_cache(run)
-    if since is None or not (run.notes / "run.json").is_file():
+    cache = issue_cache(run)
+    if since is None or not cache:
         return
     fold_issues(run.spec, known, [issue])
-    write_issue_cache(run, known, since)
+    write_issue_cache(cache, known, since)
 
 
 def fetch(run):
@@ -2901,6 +2916,9 @@ def cmd_cleanup(spec):
             removed.append(wt.name)
     git(run.repo_dir, "worktree", "prune")
     if run.notes.is_dir():
+        if (run.notes / "issues.json").is_file():  # the plan is still read after the run: keep it incremental
+            kept_issue_cache(run).parent.mkdir(parents=True, exist_ok=True)
+            os.replace(run.notes / "issues.json", kept_issue_cache(run))
         shutil.rmtree(run.notes)
         removed.append("notes")
     spec_pr = spec_pr_of(run, run.base(), plan["spec_branch"])
