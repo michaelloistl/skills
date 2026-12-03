@@ -259,7 +259,7 @@ async function planOf($: EngineInterface, spec: number, repoDir: string, nowMs: 
   const path = await findScript($)
   if (!path) return last?.plan
   plans.set(spec, { ...last, at: nowMs, failed: false })
-  const r = await $.process.run([path, 'plan', String(spec), '--json'], { cwd: repoDir, timeoutMs: 120_000 })
+  const r = await $.process.run([path, 'plan', String(spec), '--json'], { cwd: repoDir, timeoutMs: 5 * 60_000 })
   try {
     if (r.exitCode !== 0) throw new Error()
     const plan = JSON.parse(r.stdout) as Plan

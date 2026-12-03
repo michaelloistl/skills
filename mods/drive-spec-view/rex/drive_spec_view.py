@@ -29,6 +29,7 @@ FOLLOW_S = 5
 DISPATCH_S = 10
 PLAN_S = 60
 PLAN_RETRY_S = 10 * 60  # after a failed plan, such as GitHub's rate limit
+PLAN_TIMEOUT_S = 5 * 60  # after cleanup a plan lists every issue in the repo: over a minute in a large one
 STALE_AGENT_S = 5 * 60
 STALE_RUN_S = 10 * 60
 HOME = os.path.expanduser('~')
@@ -274,7 +275,9 @@ def find_skill(name):
 def run(argv, cwd=None, timeout=60):
     try:
         r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as err:
+    except subprocess.TimeoutExpired as err:
+        raise RuntimeError(f'{os.path.basename(argv[1] if len(argv) > 1 else argv[0])} timed out after {timeout}s') from err
+    except OSError as err:
         raise RuntimeError(f'{argv[0]}: {err}') from err
     if r.returncode != 0:
         lines = (r.stderr or r.stdout).strip().splitlines()
@@ -816,7 +819,7 @@ class App:
             plan, error = None, None
             try:
                 plan = json.loads(run([sys.executable, script, 'plan', str(spec), '--json'],
-                                      cwd=repo_root(common), timeout=60))
+                                      cwd=repo_root(common), timeout=PLAN_TIMEOUT_S))
             except (RuntimeError, ValueError) as err:
                 error = f'plan: {err}'
             with self.lock:
