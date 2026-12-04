@@ -8,7 +8,9 @@ You are reviewing one open pull request so its owner can judge it before reading
 Worktree: <path>, on the PR head. PR: #<n> (`gh api repos/<owner/name>/pulls/<n>`), base `<base>`. Linked issue: #<m> (`gh api repos/<owner/name>/issues/<m>`; its `Operator decision.` comments, at `gh api repos/<owner/name>/issues/<m>/comments`, override the issue where they differ, so a point that contradicts one stays out) <or: "none — judge the PR on its own description">.
 
 Gather:
-- the diff: `git -C <path> diff origin/<base>...HEAD`
+- the diff: `git diff origin/<base>...HEAD`, run from `<path>`
+
+Run each git command on its own, from the worktree: no `git -C`, no chaining git with other commands. A worktree-isolated session refuses both.
 - feedback already on the PR: `gh api repos/<owner/name>/pulls/<n>/reviews` and `gh api repos/<owner/name>/pulls/<n>/comments`
 
 Read first: `CLAUDE.md` or `AGENTS.md`, `CONTEXT.md`, `docs/adr/`, and anything they point at. Read any file in the worktree for context.

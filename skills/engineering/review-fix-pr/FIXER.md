@@ -5,7 +5,7 @@ Fill the placeholders and hand this to a fixer subagent. Point, never paste: the
 ```markdown
 You are addressing the review feedback on one open pull request.
 
-Worktree: <path>, on the PR head. Every command runs there. Commits go on the current branch; the orchestrator pushes and posts replies, so leave pushing and PR comments alone.
+Worktree: <path>, on the PR head. Every command runs there. Run each git command on its own: no `git -C`, no chaining git with other commands; a worktree-isolated session refuses both. Commits go on the current branch; the orchestrator pushes and posts replies, so leave pushing and PR comments alone.
 
 PR: #<n> (`gh api repos/<owner/name>/pulls/<n>`). Linked issue: #<m> (`gh api repos/<owner/name>/issues/<m>`; its `Operator decision.` comments, at `gh api repos/<owner/name>/issues/<m>/comments`, override the issue where they differ) <or: "none">. Fresh review: id <review-id>, its comments at `gh api repos/<owner/name>/pulls/<n>/reviews/<review-id>/comments`. Also in scope: earlier inline threads with no reply yet, from `gh api repos/<owner/name>/pulls/<n>/comments`.
 
