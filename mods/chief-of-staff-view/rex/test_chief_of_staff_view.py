@@ -1,0 +1,208 @@
+import json
+import os
+import tempfile
+import time
+import unittest
+
+import chief_of_staff_view as v
+from drive_spec_view import cw, hit_at, plain
+
+NOW = 1_800_000_000.0
+
+
+def iso(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+
+
+def agent(aid, desc, parent=None, finished=True, started=NOW - 600, last=NOW - 60, depth=1, action=None):
+    return {'id': aid, 'desc': desc, 'parent': parent, 'depth': depth, 'finished': finished,
+            'started': started, 'last': last, 'action': action}
+
+
+def gh(n, kind='issue', state='open', closes=(), subs=(), title=None):
+    return {'n': n, 'title': title or f'title {n}', 'kind': kind, 'state': state, 'closes': list(closes),
+            'subs': [{'n': s, 'state': st, 'title': f'slice {s}'} for s, st in subs], 'url': f'https://x/{n}'}
+
+
+class SessionTest(unittest.TestCase):
+    def test_a_pids_session_file_names_the_session_and_its_folder(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, '42.json'), 'w') as f:
+            json.dump({'pid': 42, 'sessionId': 'abc', 'cwd': '/Users/me/Dev/app.x'}, f)
+        self.assertEqual(v.session_of_pid(42, d), ('abc', '/Users/me/Dev/app.x'))
+        self.assertIsNone(v.session_of_pid(43, d))
+        self.assertEqual(v.transcript_of('abc', '/Users/me/Dev/app.x'),
+                         os.path.join(v.PROJECTS, '-Users-me-Dev-app-x', 'abc.jsonl'))
+
+    def test_subagents_come_from_their_meta_and_transcript(self):
+        d = tempfile.mkdtemp()
+        t = os.path.join(d, 's.jsonl')
+        open(t, 'w').close()
+        os.makedirs(os.path.join(d, 's', 'subagents'))
+        base = os.path.join(d, 's', 'subagents', 'agent-a1')
+        with open(base + '.meta.json', 'w') as f:
+            json.dump({'description': 'Fix #576', 'parentAgentId': 'a0', 'spawnDepth': 2, 'finished': False}, f)
+        with open(base + '.jsonl', 'w') as f:
+            f.write(json.dumps({'type': 'user', 'timestamp': iso(NOW - 100)}) + '\n')
+            f.write(json.dumps({'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': 'Bash', 'input': {'description': 'Run the tests'}}]}}) + '\n')
+        self.assertEqual(v.cwd_of(t), None)
+        a = v.read_agents(t)['a1']
+        self.assertEqual((a['desc'], a['parent'], a['depth'], a['finished'], a['started']),
+                         ('Fix #576', 'a0', 2, False, NOW - 100))
+        self.assertEqual(a['action'], ('tool', 'Bash Run the tests'))
+
+
+class GroupTest(unittest.TestCase):
+    def test_an_agent_names_numbers_or_takes_its_parents(self):
+        agents = {'p': agent('p', 'Drive spec #567'), 'c': agent('c', 'Explore the slices', parent='p'),
+                  'r': agent('r', 'Review PR 596 and issue 576'), 'x': agent('x', 'Tidy the README')}
+        self.assertEqual(v.refs_of(agents['c'], agents), [567])
+        self.assertEqual(v.refs_of(agents['r'], agents), [596, 576])
+        self.assertEqual(v.refs_of(agents['x'], agents), [])
+
+    def test_gh_reads_kind_state_closes_and_sub_issues(self):
+        pr = v.parse_gh({'number': 580, 'title': 't', 'state': 'open', 'draft': True, 'body': 'Closes #567',
+                         'pull_request': {'merged_at': None}, 'html_url': 'u'})
+        self.assertEqual((pr['kind'], pr['state'], pr['closes']), ('pr', 'draft', [567]))
+        merged = v.parse_gh({'number': 577, 'state': 'closed', 'pull_request': {'merged_at': iso(NOW)}})
+        self.assertEqual(merged['state'], 'merged')
+        issue = v.parse_gh({'number': 567, 'state': 'open', 'body': 'Fixes #1'},
+                           [{'number': 569, 'state': 'closed', 'title': 's'}])
+        self.assertEqual((issue['kind'], issue['closes'], issue['subs'][0]['n']), ('issue', [], 569))
+
+    def test_merged_and_closed_are_read_once_open_every_minute(self):
+        self.assertTrue(v.gh_due(None, NOW))
+        self.assertFalse(v.gh_due({'gh': gh(1, state='closed'), 'at': 0}, NOW))
+        self.assertTrue(v.gh_due({'gh': gh(1, state='closed', subs=[(2, 'open')]), 'at': 0}, NOW))
+        self.assertTrue(v.gh_due({'gh': gh(1), 'at': NOW - v.GH_S - 1}, NOW))
+        self.assertFalse(v.gh_due({'gh': None, 'at': NOW - v.GH_S - 1, 'failed': True}, NOW))
+
+    def items(self, agents, ghs=(), runs=None):
+        return {i['key']: i for i in v.build_items({a['id']: a for a in agents}, {g['n']: g for g in ghs},
+                                                   runs or {}, 'me', NOW)}
+
+    def test_a_pr_closing_an_issue_joins_it_and_unnamed_work_is_other(self):
+        items = self.items([agent('a', 'Fix #576'), agent('b', 'Review PR 596'), agent('c', 'Tidy up')],
+                           [gh(576), gh(596, 'pr', closes=[576])])
+        self.assertEqual(set(items), {576, 'other'})
+        self.assertEqual([p['n'] for p in items[576]['prs']], [596])
+        self.assertEqual(items['other']['phase'], 'done')
+
+    def test_phases(self):
+        items = self.items([agent('a', 'Fix #1', finished=False), agent('b', 'Fix #2'), agent('c', 'Fix #3'),
+                            agent('d', 'Fix #4'), agent('e', 'PR #5')],
+                           [gh(1), gh(2), gh(6, 'pr', closes=[2]), gh(3, state='closed'), gh(4), gh(5, 'pr', 'merged')])
+        self.assertEqual(items[1]['phase'], 'working')
+        self.assertEqual((items[2]['phase'], items[2]['ask']), ('yours', 'PR #6 open: review and merge'))
+        self.assertEqual(items[3]['phase'], 'done')
+        self.assertEqual((items[4]['phase'], items[4]['ask']), ('yours', 'issue open, nothing working on it'))
+        self.assertEqual(items[5]['phase'], 'done')
+
+    def test_a_spec_run_keeps_it_working_and_its_question_makes_it_yours(self):
+        run = {'state': 'running', 'step': 'build', 'session_id': 'me', 'updated_at': iso(NOW - 5)}
+        items = self.items([agent('a', 'Drive spec #7')], [gh(7)], {7: run})
+        self.assertEqual((items[7]['phase'], items[7]['run']), ('working', run))
+        ask = {**run, 'state': 'waiting', 'question': 'Merge  it?'}
+        items = self.items([agent('a', 'Drive spec #7')], [gh(7)], {7: ask})
+        self.assertEqual((items[7]['phase'], items[7]['ask']), ('yours', 'drive-spec asks: Merge it?'))
+
+    def test_an_older_run_of_the_spec_from_another_session_is_left_out(self):
+        old = {'state': 'done', 'session_id': 'other', 'updated_at': iso(NOW - 3 * 86400)}
+        self.assertIsNone(self.items([agent('a', 'Spec #7')], [gh(7)], {7: old})[7]['run'])
+        recent = {**old, 'updated_at': iso(NOW - 60)}
+        self.assertEqual(self.items([agent('a', 'Spec #7')], [gh(7)], {7: recent})[7]['run'], recent)
+
+
+class RenderTest(unittest.TestCase):
+    def setUp(self):
+        run = {'state': 'running', 'step': 'build', 'session_id': 'me', 'updated_at': iso(NOW - 5),
+               'summary': 'landed 1/5'}
+        agents = [agent('a', 'Drive spec #7'), agent('b', 'Fix #9', finished=False, action=('tool', 'Edit x.rb')),
+                  agent('c', 'Review PR 12')]
+        ghs = [gh(7, subs=[(20, 'closed'), (21, 'open'), (22, 'open'), (23, 'open'), (24, 'open')]),
+               gh(8, 'pr', 'draft', closes=[7]), gh(9), gh(12, 'pr', 'merged')]
+        self.items = v.build_items({a['id']: a for a in agents}, {g['n']: g for g in ghs}, {7: run}, 'me', NOW)
+        self.items.sort(key=lambda i: str(i['key']))  # 12, 7, 9
+
+    def text(self, selected, width=100):
+        lines, spans, head = v.render(self.items, width, NOW, selected, 'app · session me')
+        for line in lines:
+            self.assertEqual(cw(plain(line)), width, plain(line))
+        return [plain(l) for l in lines], lines, spans, head
+
+    def test_running_now_lists_agents_and_runs_nothing_drives(self):
+        out, _, _, head = self.text(0)
+        top = '\n'.join(out[:head])
+        self.assertIn('● #9     Fix #9', top)
+        self.assertIn('↳ Edit x.rb', top)
+        self.assertIn('● #7     drive-spec · build · running', top)
+        self.assertIn('2 working', out[0])
+
+    def test_a_spec_shows_its_run_pr_and_slices_collapsed_until_selected(self):
+        out, _, _, _ = self.text(0)
+        text = '\n'.join(out)
+        self.assertIn('SPEC  #7 title 7', text)
+        self.assertIn('├ ⚙ drive-spec running · build', text)
+        self.assertIn('1/5 slices', text)
+        self.assertIn('├ PR    #8 title 8', text)
+        self.assertIn(' draft ', text)
+        self.assertIn('slice ✓ #20', text)
+        self.assertIn('… 3 more slices', text)
+        self.assertIn('└ slice ○ #24', text)
+        self.assertNotIn('#22', text)
+        self.assertIn('PR    #12 title 12', text)
+        self.assertIn(' merged ', text)
+
+    def test_the_selected_item_lists_every_slice_and_its_agents(self):
+        i = [it['key'] for it in self.items].index(7)
+        out, _, spans, _ = self.text(i)
+        text = '\n'.join(out)
+        self.assertIn('slice ○ #22', text)
+        self.assertNotIn('more slices', text)
+        self.assertIn('─ agents ', text)
+        self.assertIn('⏎ run', text)
+        top, bottom = spans[i]
+        self.assertTrue(out[top].startswith(' ▶ ● SPEC'))
+        self.assertIn('agents', '\n'.join(out[top:bottom + 1]))
+
+    def test_every_line_of_an_item_selects_it(self):
+        out, lines, spans, _ = self.text(0)
+        top, bottom = spans[2]
+        for y in range(top, bottom + 1):
+            self.assertEqual(hit_at(lines[y], 4), ('row', 2))
+
+
+class AppTest(unittest.TestCase):
+    def app(self):
+        a = v.App(None, None, None)
+        a.items = [{'key': 1, 'run': None, 'gh': None}, {'key': 2, 'run': {'state': 'done'}, 'gh': None}]
+        a.opened = []
+        a.open_item = lambda: a.opened.append(a.selected)
+        return a
+
+    def test_arrows_select_and_enter_opens(self):
+        a = self.app()
+        a.on_key('down', 20)
+        a.on_key('down', 20)
+        self.assertEqual(a.selected, 1)
+        a.on_key('enter', 20)
+        self.assertEqual(a.opened, [1])
+
+    def test_a_click_selects_and_a_second_click_opens(self):
+        a = self.app()
+        a.lines, a.head = [[v.Seg('x', hit=('row', 1))]], 0
+        a.on_mouse(0, 0, 0)
+        self.assertEqual((a.selected, a.opened), (1, []))
+        a.on_mouse(0, 0, 0)
+        self.assertEqual(a.opened, [1])
+
+    def test_esc_leaves_the_run_view(self):
+        a = self.app()
+        a.run_view = object()
+        a.on_key('esc', 20)
+        self.assertIsNone(a.run_view)
+
+
+if __name__ == '__main__':
+    unittest.main()
