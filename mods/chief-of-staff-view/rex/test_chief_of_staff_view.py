@@ -116,58 +116,72 @@ class GroupTest(unittest.TestCase):
 
 class RenderTest(unittest.TestCase):
     def setUp(self):
-        run = {'state': 'running', 'step': 'build', 'session_id': 'me', 'updated_at': iso(NOW - 5),
-               'summary': 'landed 1/5'}
-        agents = [agent('a', 'Drive spec #7'), agent('b', 'Fix #9', finished=False, action=('tool', 'Edit x.rb')),
-                  agent('c', 'Review PR 12')]
-        ghs = [gh(7, subs=[(20, 'closed'), (21, 'open'), (22, 'open'), (23, 'open'), (24, 'open')]),
-               gh(8, 'pr', 'draft', closes=[7]), gh(9), gh(12, 'pr', 'merged')]
-        self.items = v.build_items({a['id']: a for a in agents}, {g['n']: g for g in ghs}, {7: run}, 'me', NOW)
-        self.items.sort(key=lambda i: str(i['key']))  # 12, 7, 9
+        run = {'state': 'running', 'step': 'build', 'session_id': 'me', 'updated_at': iso(NOW - 5)}
+        agents = [agent('a', 'Drive spec #7', started=NOW - 900), agent('b', 'Fix #9', finished=False,
+                                                                        action=('tool', 'Edit x.rb')),
+                  agent('c', 'Review PR 12', last=NOW - 3600), agent('d', 'Look at #30')]
+        ghs = [gh(7, subs=[(20, 'closed'), (21, 'open')]), gh(8, 'pr', 'draft', closes=[7]), gh(9),
+               gh(12, 'pr', 'merged')]
+        self.items = v.order(v.build_items({a['id']: a for a in agents}, {g['n']: g for g in ghs}, {7: run}, 'me',
+                                           NOW))
 
-    def text(self, selected, width=100):
-        lines, spans, head = v.render(self.items, width, NOW, selected, 'app · session me')
+    def text(self, selected, width=100, reading=False):
+        lines, spans, head = v.render(self.items, width, NOW, selected, 'app · session me', reading)
         for line in lines:
             self.assertEqual(cw(plain(line)), width, plain(line))
-        return [plain(l) for l in lines], lines, spans, head
+        return [plain(l) for l in lines], lines, spans
 
-    def test_running_now_lists_agents_and_runs_nothing_drives(self):
-        out, _, _, head = self.text(0)
-        top = '\n'.join(out[:head])
-        self.assertIn('● #9     Fix #9', top)
-        self.assertIn('↳ Edit x.rb', top)
-        self.assertIn('● #7     drive-spec · build · running', top)
-        self.assertIn('2 working', out[0])
-
-    def test_a_spec_shows_its_run_pr_and_slices_collapsed_until_selected(self):
-        out, _, _, _ = self.text(0)
-        text = '\n'.join(out)
-        self.assertIn('SPEC  #7 title 7', text)
-        self.assertIn('├ ⚙ drive-spec running · build', text)
-        self.assertIn('1/5 slices', text)
-        self.assertIn('├ PR    #8 title 8', text)
-        self.assertIn(' draft ', text)
-        self.assertIn('slice ✓ #20', text)
-        self.assertIn('… 3 more slices', text)
-        self.assertIn('└ slice ○ #24', text)
-        self.assertNotIn('#22', text)
-        self.assertIn('PR    #12 title 12', text)
-        self.assertIn(' merged ', text)
-
-    def test_the_selected_item_lists_every_slice_and_its_agents(self):
-        i = [it['key'] for it in self.items].index(7)
-        out, _, spans, _ = self.text(i)
-        text = '\n'.join(out)
-        self.assertIn('slice ○ #22', text)
-        self.assertNotIn('more slices', text)
-        self.assertIn('─ agents ', text)
-        self.assertIn('⏎ run', text)
+    def card(self, key, selected=None):
+        out, _, spans = self.text(selected if selected is not None else -1)
+        i = [it['key'] for it in self.items].index(key)
         top, bottom = spans[i]
-        self.assertTrue(out[top].startswith(' ▶ ● SPEC'))
-        self.assertIn('agents', '\n'.join(out[top:bottom + 1]))
+        return '\n'.join(out[top:bottom + 1])
 
-    def test_every_line_of_an_item_selects_it(self):
-        out, lines, spans, _ = self.text(0)
+    def test_sections_stand_working_then_your_move_then_done(self):
+        out, _, _ = self.text(-1)
+        text = '\n'.join(out)
+        self.assertLess(text.index(' WORKING  2'), text.index(' YOUR MOVE  0'))
+        self.assertLess(text.index(' YOUR MOVE  0'), text.index(' DONE  2'))
+        self.assertIn('● 2  ▲ 0  ✓ 2', out[0])
+        self.assertEqual([it['key'] for it in self.items][-1], 12)  # done, oldest last
+
+    def test_a_card_names_kind_number_state_and_age_in_its_border(self):
+        c = self.card(12)
+        self.assertIn('╭─ ✓ PR #12 ', c)
+        self.assertIn(' merged  1h00m ─╮', c)
+        self.assertIn('title 12', c)
+
+    def test_a_running_agent_shows_its_last_action(self):
+        c = self.card(9)
+        self.assertIn('● Fix #9', c)
+        self.assertIn('↳ Edit x.rb', c)
+
+    def test_a_spec_shows_its_run_pr_and_slice_progress_and_its_slices_once_selected(self):
+        c = self.card(7)
+        self.assertIn('⚙ run    ', c)
+        self.assertIn(' RUNNING   build 6/11', c)
+        self.assertIn('PR        #8 title 8', c)
+        self.assertIn(' draft ', c)
+        self.assertIn('1/2 closed', c)
+        self.assertNotIn('#21', c)
+        i = [it['key'] for it in self.items].index(7)
+        c = self.card(7, i)
+        self.assertIn('╔═ ● SPEC #7 ', c)
+        self.assertIn('✓ #20 slice 20', c)
+        self.assertIn('○ #21 slice 21', c)
+        self.assertIn('⏎ open run', c)
+        self.assertIn('agents', c)
+
+    def test_an_unread_item_says_so_in_place_of_its_kind_and_state(self):
+        c = self.card(30)
+        self.assertIn('╭─ ✓ #30 ', c)
+        self.assertIn('not read', c)
+        self.assertIn('Look at #30', c)
+        out, _, _ = self.text(-1, reading=True)
+        self.assertIn('reading…', '\n'.join(out))
+
+    def test_every_line_of_a_card_selects_it(self):
+        _, lines, spans = self.text(0)
         top, bottom = spans[2]
         for y in range(top, bottom + 1):
             self.assertEqual(hit_at(lines[y], 4), ('row', 2))

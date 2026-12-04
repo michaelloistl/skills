@@ -22,6 +22,7 @@ import termios
 import threading
 import time
 import tty
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'drive-spec-view', 'rex'))
@@ -31,8 +32,9 @@ from drive_spec_view import Seg, ago, bar, blank, card, fit, hit_at, paint, pars
 TICK_S = 2
 FOLLOW_S = 5
 GH_S = 60
-GH_RETRY_S = 10 * 60
+GH_RETRY_S = 2 * 60
 QUIET_S = 5 * 60
+GH_WORKERS = 6
 PROJECTS = os.path.expanduser('~/.claude/projects')
 SESSIONS = os.path.expanduser('~/.claude/sessions')
 
@@ -205,14 +207,19 @@ def read_runs(common_dir):
 
 # ── look ────────────────────────────────────────────────────────────────────
 
-PHASE = {'working': ('●', 'success'), 'yours': ('▲', 'warning'), 'done': ('✓', 'done')}
+# Each phase: its section title, glyph and colour, in the order the sections stand.
+PHASES = {'working': ('WORKING', '●', 'success'), 'yours': ('YOUR MOVE', '▲', 'warning'), 'done': ('DONE', '✓', 'done')}
 STATE_BG = {'open': 'success', 'draft': 'inactive', 'merged': 'merged'}
+LABEL_W = 10  # the structure block's label column: `⚙ run`, `PR`, `slices`
+
+
+def state_color(kind, state):
+    """open green, draft grey, merged purple; closed is done (blue) for an issue and failed (red) for a PR."""
+    return STATE_BG.get(state) or ('done' if kind == 'issue' and state == 'closed' else 'error')
 
 
 def state_chip(kind, state):
-    """A state as an inverted chip: open green, draft grey, merged purple; closed blue for an issue, red for a PR."""
-    color = STATE_BG.get(state) or ('done' if kind == 'issue' and state == 'closed' else 'error')
-    return Seg(f' {state} ', fg='ink', bg=color, bold=True)
+    return Seg(f' {state} ', fg='ink', bg=state_color(kind, state), bold=True)
 
 
 def kind_of(it):
@@ -221,39 +228,19 @@ def kind_of(it):
         return 'OTHER'
     if g and g['kind'] == 'pr':
         return 'PR'
-    return 'SPEC' if (g and g['subs']) or it['run'] else 'ISSUE'
+    if not g:
+        return ''  # not read yet: kind unknown
+    return 'SPEC' if g['subs'] or it['run'] else 'ISSUE'
 
 
 def title_of(it):
     if it['key'] == 'other':
-        return 'work naming no issue'
+        return 'Work that names no issue'
     return it['gh']['title'] if it['gh'] else it['agents'][0]['desc']
 
 
 def action_text(a):
     return a['action'][1] if a.get('action') else ''
-
-
-def running_lines(items, width, now):
-    """RUNNING NOW: each running agent, or a live drive-spec run nothing in the session drives, with its last action."""
-    rows = []
-    for it in items:
-        for a in it['running']:
-            rows.append((it, a['desc'], a['started'], now - a['last'], action_text(a)))
-        if not it['running'] and it['run'] and it['run'].get('state') in ACTIVE:
-            r = it['run']
-            updated = parse_time(r.get('updated_at') or '') or now
-            rows.append((it, f'drive-spec · {r.get("step")} · {r.get("state")}', None, now - updated,
-                         r.get('summary') or ''))
-    out = [fit([Seg(' RUNNING NOW ', fg='ink', bg='success', bold=True), Seg(f'  {len(rows)}', dim=True)], width)]
-    for it, desc, started, quiet, action in rows:
-        label = f'#{it["key"]}' if it['key'] != 'other' else '·'
-        out.append(fit([Seg('  ● ', fg='success'), Seg(f'{label:<7}', fg='success', bold=True),
-                        Seg(desc, bold=True, flex=True), Seg('', fill=True),
-                        Seg(f' quiet {ago(quiet)}' if quiet > QUIET_S else '', fg='error'),
-                        Seg(f' {ago(now - started)}' if started else '', dim=True), Seg(' ')], width))
-        out.append(fit([Seg('          ↳ ', fg='subtle'), Seg(action or '…', dim=True, flex=True)], width))
-    return out + [blank(width)]
 
 
 def tag(segs, hit):
@@ -262,85 +249,109 @@ def tag(segs, hit):
     return segs
 
 
-def tree_lines(items, width, now, selected):
-    """ISSUES: each item, then its run, PRs and a spec's slices as branches. The selected item lists every slice and
-    its agents; the others show the first and last slice."""
-    out = [fit([Seg(' ISSUES ', fg='ink', bg='white', bold=True), Seg(f'  {len(items)}', dim=True)], width)]
-    spans = {}
-    for i, it in enumerate(items):
-        out.append(blank(width))
-        top = len(out)
-        hit = ('row', i)
-        sel = i == selected
-        glyph, color = PHASE[it['phase']]
-        kind, g = kind_of(it), it['gh']
-        head = [Seg(' ▶ ' if sel else '   ', fg='white', bold=True), Seg(f'{glyph} ', fg=color),
-                Seg(f'{kind:<6}', fg='subtle', bold=True)]
-        if kind != 'OTHER':
-            head.append(Seg(f'#{it["key"]} ', fg=color, bold=True, link=(g or {}).get('url')))
-        head += [Seg(title_of(it), bold=True, flex=True), Seg('', fill=True)]
-        if g:
-            head += [Seg(' '), state_chip('pr' if kind == 'PR' else 'issue', g['state'])]
-        head.append(Seg(f' {ago(now - it["last"]):>5} ', dim=True))
-        out.append(tag(fit(head, width), hit))
-        if it['ask']:
-            out.append(tag(fit([Seg('         ▲ ', fg='warning'), Seg(it['ask'], fg='warning', flex=True)], width), hit))
-        subs = (g or {}).get('subs') or []
-        kids = ([('run', it['run'])] if it['run'] else []) + [('pr', p) for p in it['prs']] + \
-            [('slice', s) for s in subs]
-        hide = set()
-        slice_at = [k for k, (c, _) in enumerate(kids) if c == 'slice']
-        if not sel and len(slice_at) > 3:
-            hide = set(slice_at[1:-1])
-        for k, (ckind, c) in enumerate(kids):
-            if k in hide:
-                if k == slice_at[1]:
-                    out.append(tag(fit([Seg('         │ ', fg='subtle'),
-                                        Seg(f'… {len(hide)} more slices', dim=True)], width), hit))
-                continue
-            branch = Seg('         └ ' if k == len(kids) - 1 else '         ├ ', fg='subtle')
-            if ckind == 'run':
-                done = sum(s['state'] == 'closed' for s in subs)
-                row = [branch, Seg('⚙ drive-spec ', fg='claude', bold=True),
-                       Seg(f'{c.get("state")} · {c.get("step")}', bold=True)]
-                if subs:
-                    row.append(Seg(f'   {bar(done, len(subs), 12)} {done}/{len(subs)} slices', fg='subtle'))
-                row += [Seg('', fill=True), Seg(' ⏎ run ', fg='ink', bg='claude', bold=True) if sel else Seg('')]
-            elif ckind == 'pr':
-                row = [branch, Seg('PR    ', fg='subtle', bold=True), Seg(f'#{c["n"]} ', bold=True, link=c.get('url')),
-                       Seg(c['title'], flex=True), Seg('', fill=True), Seg(' '), state_chip('pr', c['state'])]
-            else:
-                closed = c['state'] == 'closed'
-                row = [branch, Seg('slice ', fg='subtle'), Seg('✓ ' if closed else '○ ', fg='success' if closed else 'subtle'),
-                       Seg(f'#{c["n"]} ', bold=True), Seg(c['title'], dim=closed, flex=True), Seg('', fill=True),
-                       Seg(' '), state_chip('issue', c['state'])]
-            out.append(tag(fit(row, width), hit))
-        if sel and it['agents']:
-            inner = []
-            for a in it['agents']:
-                when = time.strftime('%H:%M', time.localtime(a['started']))
-                mark = Seg('● ', fg='success') if not a['finished'] else Seg('✓ ', fg='subtle')
-                inner.append([Seg(when + ' ', dim=True), Seg('  ' * (a['depth'] - 1)), mark,
-                              Seg(a['desc'], bold=not a['finished'], flex=True), Seg('', fill=True),
-                              Seg(f' {ago(a["last"] - a["started"])}', dim=True)])
-            for line in card(inner, width - 9, 'subtle', [Seg('agents', fg='subtle', bold=True)], pad=False):
-                out.append(tag([Seg('         ')] + line, hit))
-        spans[i] = (top, len(out) - 1)
-    return out, spans
+def label(text, color='subtle'):
+    return Seg(f'{text:<{LABEL_W}}', fg=color, bold=True)
 
 
-def render(items, width, now, selected, header):
-    """The whole list view: header and RUNNING NOW stay put; the ISSUES tree scrolls. Returns (lines, spans, head)."""
+def structure(it, inner_w, selected):
+    """The card's branches, one aligned row each: the drive-spec run, each PR, then a spec's slices: a progress row,
+    and one row per slice while the card is selected."""
+    rows = []
+    subs = (it['gh'] or {}).get('subs') or []
+    done = sum(s['state'] == 'closed' for s in subs)
+    run = it['run']
+    if run:
+        state = run.get('state') or '?'
+        step = run.get('step') or '?'
+        where = f'{step} {dsv.STEPS.index(step) + 1}/{len(dsv.STEPS)}' if step in dsv.STEPS else step
+        rows.append([Seg(f'{"⚙ run":<{LABEL_W - 1}}', fg='claude', bold=True), dsv.chip(state.upper(), dsv.STATE_COLOR.get(state, 'inactive')),
+                     Seg(f'  {where}', bold=True, flex=True), Seg('', fill=True),
+                     Seg(' ⏎ open run ', fg='claude', bold=True) if selected else Seg('')])
+    for p in it['prs']:
+        rows.append([label('PR'), Seg(f'#{p["n"]} ', fg='suggestion', bold=True, link=p.get('url')),
+                     Seg(p['title'], flex=True), Seg('', fill=True), Seg(' '), state_chip('pr', p['state'])])
+    if subs:
+        tail = f'  {done}/{len(subs)} closed'
+        rows.append([label('slices'), Seg(bar(done, len(subs), max(4, min(24, inner_w - LABEL_W - len(tail)))),
+                                          fg='success' if done == len(subs) else 'suggestion'),
+                     Seg(tail, bold=True)])
+        if selected:
+            for s in subs:
+                closed = s['state'] == 'closed'
+                rows.append([Seg(' ' * LABEL_W), Seg('✓ ' if closed else '○ ', fg='success' if closed else 'subtle'),
+                             Seg(f'#{s["n"]} ', fg='suggestion' if not closed else 'subtle', bold=not closed),
+                             Seg(s['title'], dim=closed, flex=True), Seg('', fill=True),
+                             Seg(f' {s["state"]}', fg=state_color('issue', s['state']))])
+    return rows
+
+
+def item_card(it, width, now, selected, reading):
+    """One issue as a card in its phase's colour, white and double-bordered while selected: kind and number in the
+    top border, state and age at its right; then the title, what waits on you or what runs, its branches, and while
+    selected its agents."""
+    _, glyph, color = PHASES[it['phase']]
+    kind, g = kind_of(it), it['gh']
+    border = 'white' if selected else color if it['phase'] != 'done' else 'subtle'
+    inner_w = width - 6
+    title = [Seg(glyph, fg=color, bold=True)] + ([Seg(' '), Seg(kind, fg='subtle', bold=True)] if kind else [])
+    if it['key'] != 'other':
+        title += [Seg(' '), Seg(f'#{it["key"]}', fg=color, bold=True, link=(g or {}).get('url'))]
+    right = [state_chip('pr' if kind == 'PR' else 'issue', g['state'])] if g else \
+        [Seg('reading…' if reading else 'not read', dim=True)] if it['key'] != 'other' else []
+    right.append(Seg(f' {ago(now - it["last"])}', fg='subtle'))
+    inner = [[Seg(t, bold=True, dim=not g and it['key'] != 'other')] for t in dsv.wrap(title_of(it), inner_w, 2)]
+    if it['ask']:
+        inner.append([Seg('→ ', fg='warning', bold=True), Seg(it['ask'], fg='warning', flex=True)])
+    for a in it['running']:
+        quiet = now - a['last']
+        inner.append([Seg('● ', fg='success'), Seg(a['desc'], bold=True, flex=True), Seg('', fill=True),
+                      Seg(f' quiet {ago(quiet)}' if quiet > QUIET_S else '', fg='error'),
+                      Seg(f' {ago(now - a["started"])}', fg='subtle')])
+        inner.append([Seg('  ↳ ', fg='subtle'), Seg(action_text(a) or '…', dim=True, flex=True)])
+    rows = structure(it, inner_w, selected)
+    if rows:
+        inner.append([])
+        inner += rows
+    if selected and it['agents']:
+        inner += [[], [label('agents')]]
+        for a in it['agents']:
+            mark = Seg('● ', fg='success') if not a['finished'] else Seg('✓ ', fg='subtle')
+            inner.append([Seg(time.strftime('%H:%M', time.localtime(a['started'])) + '  ', fg='subtle'),
+                          Seg('  ' * (a['depth'] - 1)), mark, Seg(a['desc'], dim=a['finished'], flex=True),
+                          Seg('', fill=True), Seg(f' {ago(a["last"] - a["started"])}', fg='subtle')])
+    return card(inner, width, border, title, right, 'double' if selected else 'round', pad=False)
+
+
+def render(items, width, now, selected, header, reading=False):
+    """The list view: a header, then one section per phase (WORKING, YOUR MOVE, DONE), each a stack of item cards.
+    Returns (lines, spans, head): each item's first and last line, and how many lines stay put above the scroll."""
     width = max(40, width)
-    working = sum(i['phase'] == 'working' for i in items)
-    yours = sum(i['phase'] == 'yours' for i in items)
-    lines = [fit([Seg(' ✱ chief of staff', fg='claude', bold=True), Seg(f'  {header}', dim=True, flex=True),
-                  Seg('', fill=True), Seg(f'{working} working  ', fg='success'), Seg(f'{yours} yours  ', fg='warning'),
-                  Seg(f'{len(items) - working - yours} done ', fg='done')], width), blank(width)]
-    lines += running_lines(items, width, now)
+    counts = {p: sum(i['phase'] == p for i in items) for p in PHASES}
+    lines = [fit([Seg(' ✱ ', fg='claude', bold=True), Seg('chief of staff', fg='claude', bold=True),
+                  Seg(f'  {header}', dim=True, flex=True), Seg('', fill=True)] +
+                 [Seg(f'{g} {counts[p]}  ', fg=c, bold=True) for p, (_, g, c) in PHASES.items()], width),
+             blank(width)]
     head = len(lines)
-    tree, spans = tree_lines(items, width, now, selected)
-    return lines + tree, {i: (a + head, b + head) for i, (a, b) in spans.items()}, head
+    spans = {}
+    for phase, (name, glyph, color) in PHASES.items():
+        group = [(i, it) for i, it in enumerate(items) if it['phase'] == phase]
+        if not group and phase == 'done':
+            continue
+        lines.append(fit([Seg(f' {name}', fg=color, bold=True), Seg(f'  {len(group)}', dim=True)], width))
+        if not group:
+            lines.append(fit([Seg('   none', dim=True)], width))
+        for i, it in group:
+            top = len(lines)
+            lines += [tag(line, ('row', i)) for line in item_card(it, width, now, i == selected, reading)]
+            spans[i] = (top, len(lines) - 1)
+        lines.append(blank(width))
+    return lines, spans, head
+
+
+def order(items):
+    """Items in the order their cards stand: by phase section, newest activity first within one."""
+    rank = {p: k for k, p in enumerate(PHASES)}
+    return sorted(items, key=lambda i: (rank[i['phase']], -i['last']))
 
 
 # ── the app ─────────────────────────────────────────────────────────────────
@@ -408,24 +419,15 @@ class App:
                     self.repo = dsv.run(['gh', 'repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
                                         cwd=self.cwd, timeout=30).strip()
                 todo = list(nums)
-                while todo:
-                    n = todo.pop(0)
-                    g, failed = None, False
-                    try:
-                        j = json.loads(dsv.run(['gh', 'api', f'repos/{self.repo}/issues/{n}'], timeout=30))
-                        subs = []
-                        if not j.get('pull_request') and (j.get('sub_issues_summary') or {}).get('total'):
-                            subs = json.loads(dsv.run(['gh', 'api', f'repos/{self.repo}/issues/{n}/sub_issues'],
-                                                      timeout=30))
-                        g = parse_gh(j, subs)
-                    except (RuntimeError, ValueError, KeyError):
-                        failed = True
+                while todo:  # a round of parallel reads, then the issues those PRs close
+                    with ThreadPoolExecutor(GH_WORKERS) as pool:
+                        got = list(pool.map(self.read_gh, todo))
                     with self.lock:
-                        old = (self.gh.get(n) or {}).get('gh')
-                        self.gh[n] = {'gh': g or old, 'at': time.time(), 'failed': failed}
-                    for c in (g or {}).get('closes', []):
-                        if c not in self.gh and c not in todo:
-                            todo.append(c)
+                        for n, g in zip(todo, got):
+                            old = (self.gh.get(n) or {}).get('gh')
+                            self.gh[n] = {'gh': g or old, 'at': time.time(), 'failed': g is None}
+                        todo = sorted({c for g in got if g for c in g['closes'] if c not in self.gh})
+                    self.wake()
             except RuntimeError as err:
                 self.say(f'gh: {err}')
             finally:
@@ -433,6 +435,17 @@ class App:
                 self.wake()
 
         threading.Thread(target=work, daemon=True).start()
+
+    def read_gh(self, n):
+        """One issue or PR, with an issue's sub-issues; None when gh fails."""
+        try:
+            j = json.loads(dsv.run(['gh', 'api', f'repos/{self.repo}/issues/{n}'], timeout=30))
+            subs = []
+            if not j.get('pull_request') and (j.get('sub_issues_summary') or {}).get('total'):
+                subs = json.loads(dsv.run(['gh', 'api', f'repos/{self.repo}/issues/{n}/sub_issues'], timeout=30))
+            return parse_gh(j, subs)
+        except (RuntimeError, ValueError, KeyError):
+            return None
 
     def tick(self):
         now = time.time()
@@ -443,7 +456,7 @@ class App:
         runs = read_runs(self.common) if self.common else {}
         with self.lock:
             gh = {n: e['gh'] for n, e in self.gh.items() if e['gh']}
-            self.items = build_items(agents, gh, runs, self.session_id, now)
+            self.items = order(build_items(agents, gh, runs, self.session_id, now))
             self.runs = runs
             nums = {n for a in agents.values() for n in refs_of(a, agents)}
             due = [n for n in sorted(nums) if gh_due(self.gh.get(n), now)]
@@ -563,7 +576,8 @@ class App:
                 hints = text if text and now < until else RUN_HINTS
             else:
                 self.selected = max(0, min(self.selected, len(self.items) - 1))
-                self.lines, self.spans, self.head = render(self.items, cols, now, self.selected, self.header())
+                self.lines, self.spans, self.head = render(self.items, cols, now, self.selected, self.header(),
+                                                           self.gh_loading)
                 hints = LIST_HINTS
         head = min(self.head, height - 1)
         rows_left = height - head
