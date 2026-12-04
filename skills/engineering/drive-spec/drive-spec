@@ -251,9 +251,20 @@ def gh(*args):
     return sh(["gh", "api", *args])
 
 
+def uncommitted(wt, count_untracked=True):
+    """The paths of the worktree's changes no commit has; `count_untracked=False` leaves untracked files out."""
+    status = sh(["git", "-C", str(wt), "status", "--porcelain", *([] if count_untracked else ["--untracked-files=no"])])
+    return [x[3:] for x in status.splitlines()]
+
+
 def dirty(wt, count_untracked=True):
     """Whether the worktree holds changes no commit has; `count_untracked=False` leaves untracked files out."""
-    return git(wt, "status", "--porcelain", *([] if count_untracked else ["--untracked-files=no"])) != ""
+    return bool(uncommitted(wt, count_untracked))
+
+
+def first_paths(paths, cap):
+    """The first `cap` paths, comma-joined, with `, …` when more follow."""
+    return ", ".join(paths[:cap]) + (", …" if len(paths) > cap else "")
 
 
 def warn_untracked(wt):
@@ -865,10 +876,9 @@ def verify(run, wt, gate=None, wait=None):
     """Run the gate on the worktree's HEAD, or attach to the run already on it, and report the verdict.
     True when green, False when red, None when `wait` minutes passed first: the gate runs on, detached."""
     wt = Path(wt).resolve()
-    if dirty(wt, count_untracked=False):
-        status = sh(["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=no"])
-        changed = [x[3:] for x in status.splitlines()]
-        raise Failed(f"{wt} has uncommitted changes ({', '.join(changed[:5])}{', …' if len(changed) > 5 else ''}): "
+    changed = uncommitted(wt, count_untracked=False)
+    if changed:
+        raise Failed(f"{wt} has uncommitted changes ({first_paths(changed, 5)}): "
                      "commit them first, the verdict is recorded against a commit; a file the gate itself rewrites, "
                      "such as a lockfile, is the gate's to fix", REFUSE)
     warn_untracked(wt)
@@ -1808,10 +1818,17 @@ def session_of(log):
 
 class BadReport(Failed):
     """A report missing or malformed: the agent is asked for it once more."""
+    kind, prompt = "report", RESUME_PROMPT
+    asked, found, still = "asked for its report only", "no valid report", "still no valid report"
 
 
 class Dirty(BadReport):
     """A green report from a worktree with changes no commit has: the implementer is sent back to clear them."""
+    kind, prompt = "dirty", DIRTY_PROMPT
+    asked, found, still = "asked to clear its worktree", "its worktree dirty", "its worktree still dirty"
+
+
+RESUMES = {c.kind: c for c in (BadReport, Dirty)}
 
 
 class Mismatch(Failed):
@@ -1858,10 +1875,9 @@ def checked_report(run, m, wt, log):
     rep = parse_report(results[-1].get("result") if results else None, bool(proof_of(run, labels)), log)
     if rep["verdict"] != "green":
         return rep
-    changed = [x[3:] for x in sh(["git", "-C", str(wt), "status", "--porcelain"]).splitlines()]
+    changed = uncommitted(wt)
     if changed:
-        raise Dirty(f"{wt} has changes no commit has: {', '.join(changed[:10])}{', …' if len(changed) > 10 else ''}; "
-                    f"log {log}")
+        raise Dirty(f"{wt} has changes no commit has: {first_paths(changed, 10)}; log {log}")
     head = git(wt, "rev-parse", "HEAD")
     if len(rep["sha"]) < 7 or not head.startswith(rep["sha"]):
         raise Mismatch(f"#{m}: the report names {rep['sha'] or 'no SHA'}, but {wt} is at {head}; log {log}")
@@ -1917,14 +1933,14 @@ def launch_implementer(run, spec, m, table, restarts=0):
     return proc, log
 
 
-def resume_for_report(run, m, entry, why, dirty_tree=False):
-    """The implementer's session resumed once, asked for its report block only, or with `dirty_tree` to clear its
-    worktree and report again; its stream appended to its log."""
+def resume_for_report(run, m, entry, e):
+    """The implementer's session resumed once with `e`'s prompt, its kind recorded as `resumed`; its stream appended
+    to its log."""
     brief_path = run.notes / f"brief-{m}.md"
-    prompt = (DIRTY_PROMPT if dirty_tree else RESUME_PROMPT).format(why=why.rstrip("."), brief=brief_path)
+    prompt = e.prompt.format(why=str(e).rstrip("."), brief=brief_path)
     proc, _ = launch(run, m, "implementer", run.root / f"issue-{m}", brief_path,
                      agent_resume_argv(run, entry["session_id"]), prompt)
-    entry.update(pid=proc.pid, resumed=True)
+    entry.update(pid=proc.pid, resumed=e.kind)
     return proc
 
 
@@ -2071,16 +2087,16 @@ def cmd_build(spec, sequential, max_slices, wait=None):
             try:
                 rep = checked_report(run, m, run.root / f"issue-{m}", log)
             except BadReport as e:
-                dirty_tree = isinstance(e, Dirty)
-                if entry.get("resumed"):
-                    still = "its worktree still dirty" if dirty_tree else "still no valid report"
-                    return halt(run, table, m, f"{still} after one resume: {e}")
+                spent = entry.get("resumed")
+                if spent in (True, e.kind):
+                    return halt(run, table, m, f"{e.still} after one resume: {e}")
+                if spent:
+                    return halt(run, table, m, f"{e.found} after one resume, which {RESUMES[spent].asked}: {e}")
                 if not entry.get("session_id"):
                     return halt(run, table, m, f"{e}, and no session id to resume it with")
-                procs[m] = resume_for_report(run, m, entry, str(e), dirty_tree)
+                procs[m] = resume_for_report(run, m, entry, e)
                 write_agents(run, table)
-                asked = "asked to clear its worktree" if dirty_tree else "asked for its report only"
-                print(f"resumed #{m}: {e}; implementer pid {procs[m].pid}, {asked}", flush=True)
+                print(f"resumed #{m}: {e}; implementer pid {procs[m].pid}, {e.asked}", flush=True)
                 running.append(m)
                 continue
             except Mismatch as e:
