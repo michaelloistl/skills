@@ -235,9 +235,10 @@ def board_slices(plan, status, notes_dir, now, **io):
 def pick_run(runs, block, dispatch_rows):
     """The spec the followed block drives, and why: its pane in a status file, dispatch's match, or the only active run."""
     if block:
-        for n, r in sorted(runs.items()):
-            if r.get('pane') == block and r.get('mux', 'rex') == 'rex':
-                return n, 'pane'
+        mine = [(n, r) for n, r in runs.items() if r.get('pane') == block and r.get('mux', 'rex') == 'rex']
+        if mine:
+            # A pane can drive one run after another: the live one, else the latest.
+            return max(mine, key=lambda nr: (nr[1].get('state') in ACTIVE, nr[1].get('updated_at') or '', nr[0]))[0], 'pane'
         for row in dispatch_rows or []:
             if row.get('pane') == block and str(row.get('spec', '')).isdigit():
                 return int(row['spec']), 'pane'

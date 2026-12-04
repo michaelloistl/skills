@@ -101,6 +101,14 @@ class PickTest(unittest.TestCase):
         self.assertEqual(v.pick_run(self.RUNS, 'block:a', []), (5, 'pane'))
         self.assertEqual(v.pick_run(self.RUNS, 'block:c', []), (6, 'only active run'))
 
+    def test_a_pane_that_drove_several_runs_shows_the_live_one_then_the_latest(self):
+        runs = {5: {'pane': 'block:a', 'state': 'done', 'updated_at': '2026-12-03T12:00:00Z'},
+                9: {'pane': 'block:a', 'state': 'running', 'updated_at': '2026-12-04T18:00:00Z'},
+                4: {'pane': 'block:a', 'state': 'done', 'updated_at': '2026-12-04T19:00:00Z'}}
+        self.assertEqual(v.pick_run(runs, 'block:a', []), (9, 'pane'))
+        del runs[9]
+        self.assertEqual(v.pick_run(runs, 'block:a', []), (4, 'pane'))
+
     def test_dispatch_match_then_the_only_active_run(self):
         self.assertEqual(v.pick_run(self.RUNS, 'block:z', [{'spec': '7', 'pane': 'block:z'}]), (7, 'pane'))
         self.assertEqual(v.pick_run(self.RUNS, None, []), (6, 'only active run'))

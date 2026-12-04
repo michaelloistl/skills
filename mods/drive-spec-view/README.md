@@ -22,7 +22,7 @@ claude plugin test mods/drive-spec-view
 
 - `alt+cmd+r`, or Toggle drive-spec Run in the command palette, opens the view to the right of the focused pane, or closes it. The action is `drive_spec_view` in `rex/drive_spec_view.lua`.
 - **Which run:** it follows the pane it opened beside, reading that pane's folder every 5 seconds through the Rex API. The run shown is, first match wins:
-  1. the one whose status file names that pane in `pane`
+  1. the one whose status file names that pane in `pane`; of several, a `running` or `waiting` one, else the latest `updated_at`
   2. the one `dispatch status --json` matches to that pane, by its `spec-<n>` or `drive-spec-<n>` label or title
   3. the repo's only `running` or `waiting` run
   
