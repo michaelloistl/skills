@@ -191,7 +191,7 @@ def build_items(agents, gh, runs, session_id, now):
             phase, ask = 'done', ''
         last = max([a['last'] for a in it['agents']] + [parse_time((run or {}).get('updated_at') or '') or 0])
         out.append({'key': key, 'gh': g, 'prs': prs, 'run': run, 'agents': agents_sorted, 'running': running,
-                    'phase': phase, 'ask': ask, 'last': last})
+                    'phase': phase, 'ask': ask, 'last': last, 'first': started})
     return sorted(out, key=lambda i: -i['last'])
 
 
@@ -249,13 +249,43 @@ def tag(segs, hit):
     return segs
 
 
+NUM = re.compile(r'#(\d+)')
+
+
+def issue_url(n, repo, gh=None):
+    """An issue's or PR's page: gh's URL once read, else /issues/<n>, which GitHub sends on to a PR."""
+    g = (gh or {}).get(n)
+    return (g or {}).get('url') or (f'https://github.com/{repo}/issues/{n}' if repo else None)
+
+
+def linked(text, repo, gh=None, **style):
+    """`text` as segments in `style`, each `#n` in it a link that opens on click."""
+    out, at = [], 0
+    for m in NUM.finditer(text):
+        if m.start() > at:
+            out.append(Seg(text[at:m.start()], **style))
+        url = issue_url(int(m.group(1)), repo, gh)
+        out.append(Seg(m.group(0), **{**style, 'fg': 'suggestion', 'flex': False}, hit=('open', url) if url else None,
+                       link=url))
+        at = m.end()
+    if at < len(text):
+        out.append(Seg(text[at:], **style))
+    return out
+
+
+def number(n, repo, gh=None, **style):
+    url = issue_url(n, repo, gh)
+    return Seg(f'#{n}', **style, hit=('open', url) if url else None, link=url)
+
+
 def label(text, color='subtle'):
     return Seg(f'{text:<{LABEL_W}}', fg=color, bold=True)
 
 
-def structure(it, inner_w, selected):
-    """The card's branches, one aligned row each: the drive-spec run, each PR, then a spec's slices: a progress row,
-    and one row per slice while the card is selected."""
+def structure(it, inner_w, selected, repo=None, gh=None):
+    """The card's branches on one grid: a label column, then a number or step, a title, and a state chip at the
+    right edge. The drive-spec run, each PR, then a spec's slices: a progress row, and one row per slice while the
+    card is selected."""
     rows = []
     subs = (it['gh'] or {}).get('subs') or []
     done = sum(s['state'] == 'closed' for s in subs)
@@ -263,13 +293,14 @@ def structure(it, inner_w, selected):
     if run:
         state = run.get('state') or '?'
         step = run.get('step') or '?'
-        where = f'{step} {dsv.STEPS.index(step) + 1}/{len(dsv.STEPS)}' if step in dsv.STEPS else step
-        rows.append([Seg(f'{"⚙ run":<{LABEL_W - 1}}', fg='claude', bold=True), dsv.chip(state.upper(), dsv.STATE_COLOR.get(state, 'inactive')),
-                     Seg(f'  {where}', bold=True, flex=True), Seg('', fill=True),
-                     Seg(' ⏎ open run ', fg='claude', bold=True) if selected else Seg('')])
+        where = f'step {dsv.STEPS.index(step) + 1}/{len(dsv.STEPS)} · {step}' if step in dsv.STEPS else step
+        rows.append([label('run', 'claude'), Seg(where, bold=True, flex=True),
+                     Seg('   enter opens it' if selected else '', fg='claude'), Seg('', fill=True), Seg(' '),
+                     Seg(f' {state} ', fg='ink', bg=dsv.STATE_COLOR.get(state, 'inactive'), bold=True)])
     for p in it['prs']:
-        rows.append([label('PR'), Seg(f'#{p["n"]} ', fg='suggestion', bold=True, link=p.get('url')),
-                     Seg(p['title'], flex=True), Seg('', fill=True), Seg(' '), state_chip('pr', p['state'])])
+        rows.append([label('PR'), number(p['n'], repo, gh, fg='suggestion', bold=True), Seg(' '),
+                     *linked(p['title'], repo, gh, flex=True), Seg('', fill=True), Seg(' '),
+                     state_chip('pr', p['state'])])
     if subs:
         tail = f'  {done}/{len(subs)} closed'
         rows.append([label('slices'), Seg(bar(done, len(subs), max(4, min(24, inner_w - LABEL_W - len(tail)))),
@@ -278,14 +309,14 @@ def structure(it, inner_w, selected):
         if selected:
             for s in subs:
                 closed = s['state'] == 'closed'
-                rows.append([Seg(' ' * LABEL_W), Seg('✓ ' if closed else '○ ', fg='success' if closed else 'subtle'),
-                             Seg(f'#{s["n"]} ', fg='suggestion' if not closed else 'subtle', bold=not closed),
-                             Seg(s['title'], dim=closed, flex=True), Seg('', fill=True),
-                             Seg(f' {s["state"]}', fg=state_color('issue', s['state']))])
+                rows.append([Seg(' ' * (LABEL_W - 2)), Seg('✓ ' if closed else '○ ', fg='success' if closed else 'subtle'),
+                             number(s['n'], repo, gh, fg='suggestion' if not closed else 'subtle', bold=not closed),
+                             Seg(' '), *linked(s['title'], repo, gh, dim=closed, flex=True), Seg('', fill=True),
+                             Seg(' '), Seg(f' {s["state"]} ', fg=state_color('issue', s['state']), bold=True)])
     return rows
 
 
-def item_card(it, width, now, selected, reading):
+def item_card(it, width, now, selected, reading, repo=None, gh=None):
     """One issue as a card in its phase's colour, white and double-bordered while selected: kind and number in the
     top border, state and age at its right; then the title, what waits on you or what runs, its branches, and while
     selected its agents."""
@@ -295,20 +326,21 @@ def item_card(it, width, now, selected, reading):
     inner_w = width - 6
     title = [Seg(glyph, fg=color, bold=True)] + ([Seg(' '), Seg(kind, fg='subtle', bold=True)] if kind else [])
     if it['key'] != 'other':
-        title += [Seg(' '), Seg(f'#{it["key"]}', fg=color, bold=True, link=(g or {}).get('url'))]
+        title += [Seg(' '), number(it['key'], repo, gh, fg=color, bold=True)]
     right = [state_chip('pr' if kind == 'PR' else 'issue', g['state'])] if g else \
         [Seg('reading…' if reading else 'not read', dim=True)] if it['key'] != 'other' else []
     right.append(Seg(f' {ago(now - it["last"])}', fg='subtle'))
-    inner = [[Seg(t, bold=True, dim=not g and it['key'] != 'other')] for t in dsv.wrap(title_of(it), inner_w, 2)]
+    inner = [linked(t, repo, gh, bold=True, dim=not g and it['key'] != 'other')
+             for t in dsv.wrap(title_of(it), inner_w, 2)]
     if it['ask']:
-        inner.append([Seg('→ ', fg='warning', bold=True), Seg(it['ask'], fg='warning', flex=True)])
+        inner.append([Seg('→ ', fg='warning', bold=True), *linked(it['ask'], repo, gh, fg='warning', flex=True)])
     for a in it['running']:
         quiet = now - a['last']
-        inner.append([Seg('● ', fg='success'), Seg(a['desc'], bold=True, flex=True), Seg('', fill=True),
+        inner.append([Seg('● ', fg='success'), *linked(a['desc'], repo, gh, bold=True, flex=True), Seg('', fill=True),
                       Seg(f' quiet {ago(quiet)}' if quiet > QUIET_S else '', fg='error'),
                       Seg(f' {ago(now - a["started"])}', fg='subtle')])
         inner.append([Seg('  ↳ ', fg='subtle'), Seg(action_text(a) or '…', dim=True, flex=True)])
-    rows = structure(it, inner_w, selected)
+    rows = structure(it, inner_w, selected, repo, gh)
     if rows:
         inner.append([])
         inner += rows
@@ -317,14 +349,15 @@ def item_card(it, width, now, selected, reading):
         for a in it['agents']:
             mark = Seg('● ', fg='success') if not a['finished'] else Seg('✓ ', fg='subtle')
             inner.append([Seg(time.strftime('%H:%M', time.localtime(a['started'])) + '  ', fg='subtle'),
-                          Seg('  ' * (a['depth'] - 1)), mark, Seg(a['desc'], dim=a['finished'], flex=True),
+                          Seg('  ' * (a['depth'] - 1)), mark, *linked(a['desc'], repo, gh, dim=a['finished'], flex=True),
                           Seg('', fill=True), Seg(f' {ago(a["last"] - a["started"])}', fg='subtle')])
     return card(inner, width, border, title, right, 'double' if selected else 'round', pad=False)
 
 
-def render(items, width, now, selected, header, reading=False):
+def render(items, width, now, selected, header, reading=False, repo=None, gh=None):
     """The list view: a header, then one section per phase (WORKING, YOUR MOVE, DONE), each a stack of item cards.
-    Returns (lines, spans, head): each item's first and last line, and how many lines stay put above the scroll."""
+    `selected` is an item's key. Returns (lines, spans, head): each item's first and last line by key, and how many
+    lines stay put above the scroll."""
     width = max(40, width)
     counts = {p: sum(i['phase'] == p for i in items) for p in PHASES}
     lines = [fit([Seg(' ✱ ', fg='claude', bold=True), Seg('chief of staff', fg='claude', bold=True),
@@ -340,18 +373,20 @@ def render(items, width, now, selected, header, reading=False):
         lines.append(fit([Seg(f' {name}', fg=color, bold=True), Seg(f'  {len(group)}', dim=True)], width))
         if not group:
             lines.append(fit([Seg('   none', dim=True)], width))
-        for i, it in group:
+        for _, it in group:
             top = len(lines)
-            lines += [tag(line, ('row', i)) for line in item_card(it, width, now, i == selected, reading)]
-            spans[i] = (top, len(lines) - 1)
+            k = it['key']
+            lines += [tag(line, ('row', k)) for line in item_card(it, width, now, k == selected, reading, repo, gh)]
+            spans[k] = (top, len(lines) - 1)
         lines.append(blank(width))
     return lines, spans, head
 
 
 def order(items):
-    """Items in the order their cards stand: by phase section, newest activity first within one."""
+    """Items in the order their cards stand: by phase section, then newest first by when the session took the item
+    up. Activity leaves the order alone, so cards hold still while agents work."""
     rank = {p: k for k, p in enumerate(PHASES)}
-    return sorted(items, key=lambda i: (rank[i['phase']], -i['last']))
+    return sorted(items, key=lambda i: (rank[i['phase']], -i['first'], str(i['key'])))
 
 
 # ── the app ─────────────────────────────────────────────────────────────────
@@ -372,7 +407,7 @@ class App:
         self.wake_r, self.wake_w = os.pipe()
         self.items, self.gh, self.runs = [], {}, {}
         self.gh_loading = False
-        self.selected, self.scroll, self.follow_selection = 0, 0, False
+        self.selected, self.scroll, self.follow_selection = None, 0, False  # selected: an item's key
         self.lines, self.spans, self.head = [], {}, 0
         self.status_line, self.lost = ('', 0.0), ''
         self.run_view = None  # a drive_spec_view App while a spec's run is open
@@ -405,7 +440,7 @@ class App:
             with self.lock:
                 self.session_id, self.cwd = sid, cwd
                 self.transcript = transcript_of(sid, cwd)
-                self.common, self.repo, self.selected, self.scroll = '', None, 0, 0
+                self.common, self.repo, self.selected, self.scroll = '', None, None, 0
 
     def fetch_gh(self, nums):
         """Reads each due number's issue or PR, and a PR's closed issue, with gh; off the tick thread."""
@@ -477,7 +512,7 @@ class App:
     # ── actions
 
     def current(self):
-        return self.items[self.selected] if 0 <= self.selected < len(self.items) else None
+        return next((it for it in self.items if it['key'] == self.selected), None)
 
     def open_url(self, url):
         if url:
@@ -502,8 +537,10 @@ class App:
         self.run_view, self.scroll = view, 0
 
     def move(self, step):
-        if self.items:
-            self.selected = max(0, min(len(self.items) - 1, self.selected + step))
+        keys = [it['key'] for it in self.items]
+        if keys:
+            i = keys.index(self.selected) + step if self.selected in keys else 0
+            self.selected = keys[max(0, min(len(keys) - 1, i))]
             self.follow_selection = True
 
     def on_key(self, key, height):
@@ -546,6 +583,8 @@ class App:
         if self.run_view:
             if hit:
                 self.run_view.act(hit)
+        elif hit and hit[0] == 'open':
+            self.open_url(hit[1])
         elif hit and hit[0] == 'row':
             if hit[1] == self.selected:
                 self.open_item()
@@ -559,6 +598,17 @@ class App:
             return self.lost
         where = os.path.basename(self.cwd)
         return f'{where} · session {self.session_id[:8]}' if self.session_id else f'{where} · no session'
+
+    def anchor(self, height):
+        """The card at the top of the scrolled view, and how far into it the view starts: a redraw puts it back there,
+        so a card growing or moving above it leaves the view still."""
+        if not self.spans or self.run_view:
+            return None
+        y = min(self.head, height - 1) + self.scroll
+        for key, (top, bottom) in self.spans.items():
+            if top <= y <= bottom or y < top:
+                return key, y - top
+        return None
 
     def draw(self):
         try:
@@ -575,9 +625,15 @@ class App:
                 text, until = self.run_view.status_line
                 hints = text if text and now < until else RUN_HINTS
             else:
-                self.selected = max(0, min(self.selected, len(self.items) - 1))
+                keys = [it['key'] for it in self.items]
+                if self.selected not in keys:
+                    self.selected = keys[0] if keys else None
+                anchor = self.anchor(height)
+                gh = {n: e['gh'] for n, e in self.gh.items() if e['gh']}
                 self.lines, self.spans, self.head = render(self.items, cols, now, self.selected, self.header(),
-                                                           self.gh_loading)
+                                                           self.gh_loading, self.repo, gh)
+                if anchor and anchor[0] in self.spans:  # hold the card at the top of the view where it was
+                    self.scroll = self.spans[anchor[0]][0] - self.head + anchor[1]
                 hints = LIST_HINTS
         head = min(self.head, height - 1)
         rows_left = height - head

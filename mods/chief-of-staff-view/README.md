@@ -13,16 +13,17 @@ It imports `../../drive-spec-view/rex/drive_spec_view.py` for drawing and opens 
   - `●` working: an agent or its drive-spec run is running.
   - `▲` your move: its drive-spec run asks a question, a PR is open or draft, or the issue is open and nothing works on it.
   - `✓` done: everything else.
-- **Layout:** a header with the folder, the session and how many items are in each phase, then one section per phase, `WORKING`, `YOUR MOVE` and `DONE`, newest activity first within each. Each item is a card in its phase's colour (grey once done):
+- **Layout:** a header with the folder, the session and how many items are in each phase, then one section per phase, `WORKING`, `YOUR MOVE` and `DONE`. Within a section, cards stand newest first by when the session took the item up, so activity leaves them in place. Each item is a card in its phase's colour (grey once done):
   - **Border:** the glyph, kind (`ISSUE`, `SPEC` for an issue with sub-issues or a drive-spec run, `PR` for a PR with no issue, `OTHER`) and number on the left; the state chip and the time since its last activity on the right. An item not read from GitHub yet shows `reading…`, or `not read` after a failed read, and no kind.
   - **Body:** the title; a yellow `→` line saying what waits on you; each running agent with how long it has run, its last tool call, and `quiet` once silent for 5 minutes.
-  - **Branches**, one aligned row each: `⚙ run` with the drive-spec run's state and step, each `PR` with its state chip, and a spec's `slices` as a closed/total bar.
+  - **Branches**, on one grid: a label column, then a number or step, a title, and a state chip at the right edge. `run` with the drive-spec run's step and state, each `PR` with its state, and a spec's `slices` as a closed/total bar.
   - **Selected** (white, double border): every slice with its state, and the agents: each one's start time, nesting, and how long it ran.
+  - Every `#n`, in a border, a branch, a title or an agent's description, is a link: a click opens it on GitHub.
   - Chips: `open` green, `draft` grey, `merged` purple, `closed` blue for an issue and red for a PR.
 - **A spec's run:** a status file in `$GIT_COMMON_DIR/drive-spec/status/` for the item's number. It's left out when another session wrote it more than an hour before this session's first agent for the item started.
 - **Run view:** `⏎` on an item with a run opens drive-spec-view's run view in this pane, with its keys (`←→` switch run, `⏎` open PR, `l` log, `g` go to run, click a `#`). `esc` goes back.
 - **Refresh:** subagents and status files every 2 seconds. Each issue and PR comes from `gh api repos/<repo>/issues/<n>`, sub-issues from `…/sub_issues`, six reads at a time, every 60 seconds; merged or closed ones with every slice closed are read once. After a failed read the next waits 2 minutes.
-- **Keys:** `↑↓`/`jk` select, `⏎` open the run, else the issue or PR on GitHub, `o` open on GitHub, `r` read every issue and PR again, `q` close. A click selects an item; a click on the selected one opens it like `⏎`. The wheel scrolls.
+- **Keys:** `↑↓`/`jk` select, `⏎` open the run, else the issue or PR on GitHub, `o` open on GitHub, `r` read every issue and PR again, `q` close. A click selects an item; a click on the selected one opens it like `⏎`. The wheel scrolls. The selection follows its item, and a redraw keeps the card at the top of the view in place, so a card growing or moving above it leaves the view still.
 - It reads only the machine it runs on: in a session on a remote host, it shows that host's sessions.
 
 Add the action on each machine whose Rex server should have it, and run the reload there:

@@ -119,7 +119,7 @@ class RenderTest(unittest.TestCase):
         run = {'state': 'running', 'step': 'build', 'session_id': 'me', 'updated_at': iso(NOW - 5)}
         agents = [agent('a', 'Drive spec #7', started=NOW - 900), agent('b', 'Fix #9', finished=False,
                                                                         action=('tool', 'Edit x.rb')),
-                  agent('c', 'Review PR 12', last=NOW - 3600), agent('d', 'Look at #30')]
+                  agent('c', 'Review PR 12', started=NOW - 7200, last=NOW - 3600), agent('d', 'Look at #30')]
         ghs = [gh(7, subs=[(20, 'closed'), (21, 'open')]), gh(8, 'pr', 'draft', closes=[7]), gh(9),
                gh(12, 'pr', 'merged')]
         self.items = v.order(v.build_items({a['id']: a for a in agents}, {g['n']: g for g in ghs}, {7: run}, 'me',
@@ -132,13 +132,12 @@ class RenderTest(unittest.TestCase):
         return [plain(l) for l in lines], lines, spans
 
     def card(self, key, selected=None):
-        out, _, spans = self.text(selected if selected is not None else -1)
-        i = [it['key'] for it in self.items].index(key)
-        top, bottom = spans[i]
+        out, _, spans = self.text(selected)
+        top, bottom = spans[key]
         return '\n'.join(out[top:bottom + 1])
 
     def test_sections_stand_working_then_your_move_then_done(self):
-        out, _, _ = self.text(-1)
+        out, _, _ = self.text(None)
         text = '\n'.join(out)
         self.assertLess(text.index(' WORKING  2'), text.index(' YOUR MOVE  0'))
         self.assertLess(text.index(' YOUR MOVE  0'), text.index(' DONE  2'))
@@ -158,18 +157,17 @@ class RenderTest(unittest.TestCase):
 
     def test_a_spec_shows_its_run_pr_and_slice_progress_and_its_slices_once_selected(self):
         c = self.card(7)
-        self.assertIn('⚙ run    ', c)
-        self.assertIn(' RUNNING   build 6/11', c)
+        self.assertIn('run       step 6/11 · build', c)
+        self.assertIn(' running ', c)
         self.assertIn('PR        #8 title 8', c)
         self.assertIn(' draft ', c)
         self.assertIn('1/2 closed', c)
         self.assertNotIn('#21', c)
-        i = [it['key'] for it in self.items].index(7)
-        c = self.card(7, i)
+        c = self.card(7, 7)
         self.assertIn('╔═ ● SPEC #7 ', c)
         self.assertIn('✓ #20 slice 20', c)
         self.assertIn('○ #21 slice 21', c)
-        self.assertIn('⏎ open run', c)
+        self.assertIn('enter opens it', c)
         self.assertIn('agents', c)
 
     def test_an_unread_item_says_so_in_place_of_its_kind_and_state(self):
@@ -177,20 +175,46 @@ class RenderTest(unittest.TestCase):
         self.assertIn('╭─ ✓ #30 ', c)
         self.assertIn('not read', c)
         self.assertIn('Look at #30', c)
-        out, _, _ = self.text(-1, reading=True)
+        out, _, _ = self.text(None, reading=True)
         self.assertIn('reading…', '\n'.join(out))
 
     def test_every_line_of_a_card_selects_it(self):
-        _, lines, spans = self.text(0)
-        top, bottom = spans[2]
+        _, lines, spans = self.text(9)
+        top, bottom = spans[9]
         for y in range(top, bottom + 1):
-            self.assertEqual(hit_at(lines[y], 4), ('row', 2))
+            self.assertEqual(hit_at(lines[y], 4), ('row', 9))
+
+    def test_branch_rows_share_one_column_grid(self):
+        lines, _, _ = v.render(self.items, 100, NOW, 7, 'h')
+        text = [plain(l) for l in lines]
+        rows = [t for t in text if t.startswith('║  ') and any(w in t for w in ('run   ', 'PR    ', '#20', '#21'))]
+        self.assertEqual(len({t.index('#') if '#' in t else t.index('step') for t in rows}), 1, rows)
+        ends = {len(t.rstrip(' ║')) for t in rows}
+        self.assertEqual(len(ends), 1, rows)
+
+    def test_every_issue_number_opens_its_page(self):
+        lines, _, _ = v.render(self.items, 100, NOW, 7, 'h', repo='o/r', gh={8: {'url': 'https://x/8'}})
+        text = [plain(l) for l in lines]
+        y = next(k for k, t in enumerate(text) if 'PR        #8' in t)
+        self.assertEqual(hit_at(lines[y], text[y].index('#8')), ('open', 'https://x/8'))
+        y = next(k for k, t in enumerate(text) if '● Fix #9' in t)
+        self.assertEqual(hit_at(lines[y], text[y].index('#9')), ('open', 'https://github.com/o/r/issues/9'))
+        y = next(k for k, t in enumerate(text) if '═ ● SPEC #7' in t)
+        self.assertEqual(hit_at(lines[y], text[y].index('#7')), ('open', 'https://github.com/o/r/issues/7'))
+        self.assertEqual(hit_at(lines[y], 2), ('row', 7))
+
+    def test_cards_keep_their_order_as_activity_changes(self):
+        before = [it['key'] for it in self.items]
+        for it in self.items:
+            it['last'] = NOW - (hash(str(it['key'])) % 1000)
+        self.assertEqual([it['key'] for it in v.order(self.items)], before)
 
 
 class AppTest(unittest.TestCase):
     def app(self):
         a = v.App(None, None, None)
         a.items = [{'key': 1, 'run': None, 'gh': None}, {'key': 2, 'run': {'state': 'done'}, 'gh': None}]
+        a.selected = 1
         a.opened = []
         a.open_item = lambda: a.opened.append(a.selected)
         return a
@@ -199,17 +223,19 @@ class AppTest(unittest.TestCase):
         a = self.app()
         a.on_key('down', 20)
         a.on_key('down', 20)
-        self.assertEqual(a.selected, 1)
+        self.assertEqual(a.selected, 2)
         a.on_key('enter', 20)
-        self.assertEqual(a.opened, [1])
+        self.assertEqual(a.opened, [2])
+        a.items.reverse()  # a reorder keeps the selected item
+        self.assertEqual(a.current()['key'], 2)
 
     def test_a_click_selects_and_a_second_click_opens(self):
         a = self.app()
-        a.lines, a.head = [[v.Seg('x', hit=('row', 1))]], 0
+        a.lines, a.head = [[v.Seg('x', hit=('row', 2))]], 0
         a.on_mouse(0, 0, 0)
-        self.assertEqual((a.selected, a.opened), (1, []))
+        self.assertEqual((a.selected, a.opened), (2, []))
         a.on_mouse(0, 0, 0)
-        self.assertEqual(a.opened, [1])
+        self.assertEqual(a.opened, [2])
 
     def test_esc_leaves_the_run_view(self):
         a = self.app()
