@@ -9,9 +9,9 @@ Worktree: <path>, on the PR head. PR: #<n> (`gh api repos/<owner/name>/pulls/<n>
 
 Gather:
 - the diff: `git diff origin/<base>...HEAD`, run from `<path>`
+- feedback already on the PR: `gh api repos/<owner/name>/pulls/<n>/reviews` and `gh api repos/<owner/name>/pulls/<n>/comments`
 
 Run each git command on its own, from the worktree: no `git -C`, no chaining git with other commands. A worktree-isolated session refuses both.
-- feedback already on the PR: `gh api repos/<owner/name>/pulls/<n>/reviews` and `gh api repos/<owner/name>/pulls/<n>/comments`
 
 Read first: `CLAUDE.md` or `AGENTS.md`, `CONTEXT.md`, `docs/adr/`, and anything they point at. Read any file in the worktree for context.
 
