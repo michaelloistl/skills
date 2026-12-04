@@ -15,6 +15,7 @@ import textwrap
 import time
 import types
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("drive-spec")
@@ -573,6 +574,21 @@ class IssueCache(Cli):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("#12", out.stdout)
         self.assertNotIn("#11", out.stdout)
+
+
+    def test_an_unblocked_slice_stays_unblocked_while_the_list_lags(self):
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("plan", "10")
+        self.edit_state(lambda st: st["issues"]["11"]["labels"].append("agent:blocked"))
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.edit_state(lambda st: st["issues"]["11"].update(updated_at=now))
+        self.assertEqual(self.run_ds("frontier", "10").returncode, 2)
+        before = dict(self.gh_state()["issues"]["11"], updated_at="2001-01-01T00:00:00Z")
+        self.assertEqual(self.run_ds("unblock", "10", "11").returncode, 0)
+        self.edit_state(lambda st: st.update(list_lag={"11": before}))
+        out = self.run_ds("frontier", "10", "--sequential")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("#11", out.stdout)
 
 
 class Verify(Cli):
@@ -1397,6 +1413,12 @@ if "--resume" in sys.argv:
     print(json.dumps({"type": "system", "subtype": "init", "session_id": session}), flush=True)
     if mode == "undeclared":
         result(session, block(head(), "green", verify(), ["test_old.py: superseded by work-11.txt"]))
+    elif mode == "dirty":
+        subprocess.run(["git", "checkout", "--", "."], check=True)
+        os.remove("rewritten.txt")
+        result(session, block(head(), "green", verify()))
+    elif mode == "dirty-stays":
+        result(session, block(head(), "green", f"green {head()[:12]} (already verified)"))
     else:
         result(session, block(head(), "green", verify()) if mode == "malformed" else "I have nothing more to add.")
     sys.exit(0)
@@ -1436,6 +1458,10 @@ if mode in ("behind", "unverified"):
     commit(f"late-{m}.txt", f"Tidy #{m}")
     if mode == "unverified":
         sha = head()
+if mode.startswith("dirty"):
+    with open(f"work-{m}.txt", "a") as f:
+        f.write("rewritten by the run\n")
+    open("rewritten.txt", "w").close()
 if mode != "green" and mode != "bodied":
     verdict = "red" if mode == "red" else "green"
     text = {"none": "Built it.", "malformed": "Built it.\n\n<report>{not json}</report>"}.get(mode)
@@ -1648,6 +1674,28 @@ class Build(BuildCase):
                                    r"deleted\): name each by its full repo-relative path")
         self.assertEqual(lines[3:5], ["integrated #11: merged #100", "landed #11"])
         self.assertEqual(len(self.resumes(11)), 1)
+
+    def test_a_green_report_from_a_dirty_worktree_sends_the_implementer_back(self):
+        self.mode(11, "dirty")
+        out = self.run_ds("build", "10", "--sequential")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = out.stdout.splitlines()
+        self.assertRegex(lines[1], rf"^resumed #11: {re.escape(str(self.wt))} has changes no commit has: "
+                                   r"work-11.txt, rewritten.txt; log .*; implementer pid \d+, "
+                                   r"asked to clear its worktree$")
+        self.assertRegex(lines[2], r"^reported #11: green [0-9a-f]{12} \(already verified\)$")
+        self.assertEqual(lines[3:5], ["integrated #11: merged #100", "landed #11"])
+        [argv] = self.resumes(11)
+        self.assertIn("`git status --short` must print nothing", argv[-1])
+        self.assertIn("work-11.txt", argv[-1])
+        self.assertEqual(len(self.spawns(11)), 1)
+
+    def test_a_worktree_still_dirty_after_the_resume_halts(self):
+        self.mode(11, "dirty-stays")
+        out = self.run_ds("build", "10", "--sequential")
+        self.assertIn("asked to clear its worktree", out.stdout)
+        self.assert_halted(out, 11, "its worktree still dirty after one resume", "work-11.txt")
+        self.assertEqual((len(self.resumes(11)), self.gh_state()["pulls"]), (1, []))
 
     def test_still_no_report_after_the_resume_halts_naming_the_log(self):
         self.mode(11, "none")

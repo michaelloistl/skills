@@ -405,6 +405,11 @@ def remember_issue(run, issue):
     write_issue_cache(cache, known, since)
 
 
+def refresh_issue(run, m):
+    """Folds the issue as it stands now into the cache, after a label write the list endpoint has yet to show."""
+    remember_issue(run, json.loads(gh(f"repos/{run.repo}/issues/{m}", "--jq", ISSUE_JQ)))
+
+
 def fetch(run):
     spec, repo = run.spec, run.repo
     spec_issue = json.loads(gh(f"repos/{repo}/issues/{spec}", "--jq", "{number,title,body,state,pull_request}"))
@@ -1676,6 +1681,10 @@ DEFAULT_AGENT_RESUME = [*DEFAULT_AGENT, "--resume", "{session}"]
 RESUME_PROMPT = ("Your last response did not end with a valid report block: {why}. Reply with that block only, "
                  "nothing before or after it: <report>{{\"sha\": ..., \"verdict\": ..., \"verdictLine\": ..., "
                  "\"deviations\": [...], \"unverified\": [...], \"proof\": ...}}</report>, as {brief} describes.")
+DIRTY_PROMPT = ("You reported green, but {why}. `integrate` refuses a dirty worktree. Running the change, or a "
+                "command after the gate, rewrote them: restore each to what HEAD holds and delete what it created; "
+                "or, if a change belongs in the slice, commit it and run the verify gate again, as {brief} says. "
+                "`git status --short` must print nothing. Then end with a fresh report block for the HEAD you leave.")
 REPORT = re.compile(r"<report>(.*?)</report>\s*\Z", re.S)
 REPORT_TYPES = {"sha": str, "verdict": str, "verdictLine": str, "deviations": list, "unverified": list}
 
@@ -1801,6 +1810,10 @@ class BadReport(Failed):
     """A report missing or malformed: the agent is asked for it once more."""
 
 
+class Dirty(BadReport):
+    """A green report from a worktree with changes no commit has: the implementer is sent back to clear them."""
+
+
 class Mismatch(Failed):
     """A green report the worktree contradicts: its SHA not HEAD, or a gate verdict `drive-spec verify` never recorded."""
 
@@ -1835,15 +1848,20 @@ def parse_report(text, proved, log):
 
 
 def checked_report(run, m, wt, log):
-    """The implementer's report, parsed from its log; a green one with its SHA the worktree's HEAD, green the gate
-    verdict `drive-spec verify` recorded for that commit, and `deviations` naming each path `integrate` would refuse
-    it for (a BadReport, so `build` resumes the implementer to fix it). A red one halts the slice whatever the gate
+    """The implementer's report, parsed from its log; a green one from a worktree with nothing uncommitted (a Dirty,
+    so `build` sends the implementer back to clear it), with its SHA the worktree's HEAD, green the gate verdict
+    `drive-spec verify` recorded for that commit, and `deviations` naming each path `integrate` would refuse it for
+    (a BadReport, so `build` resumes the implementer to fix it). A red one halts the slice whatever the gate
     recorded."""
     results = [e for e in stream(log) if e.get("type") == "result"]
     labels = json.loads(gh(f"repos/{run.repo}/issues/{m}", "--jq", "[.labels[].name]"))
     rep = parse_report(results[-1].get("result") if results else None, bool(proof_of(run, labels)), log)
     if rep["verdict"] != "green":
         return rep
+    changed = [x[3:] for x in sh(["git", "-C", str(wt), "status", "--porcelain"]).splitlines()]
+    if changed:
+        raise Dirty(f"{wt} has changes no commit has: {', '.join(changed[:10])}{', …' if len(changed) > 10 else ''}; "
+                    f"log {log}")
     head = git(wt, "rev-parse", "HEAD")
     if len(rep["sha"]) < 7 or not head.startswith(rep["sha"]):
         raise Mismatch(f"#{m}: the report names {rep['sha'] or 'no SHA'}, but {wt} is at {head}; log {log}")
@@ -1899,10 +1917,11 @@ def launch_implementer(run, spec, m, table, restarts=0):
     return proc, log
 
 
-def resume_for_report(run, m, entry, why):
-    """The implementer's session resumed once, asked for its report block only; its stream appended to its log."""
+def resume_for_report(run, m, entry, why, dirty_tree=False):
+    """The implementer's session resumed once, asked for its report block only, or with `dirty_tree` to clear its
+    worktree and report again; its stream appended to its log."""
     brief_path = run.notes / f"brief-{m}.md"
-    prompt = RESUME_PROMPT.format(why=why.rstrip("."), brief=brief_path)
+    prompt = (DIRTY_PROMPT if dirty_tree else RESUME_PROMPT).format(why=why.rstrip("."), brief=brief_path)
     proc, _ = launch(run, m, "implementer", run.root / f"issue-{m}", brief_path,
                      agent_resume_argv(run, entry["session_id"]), prompt)
     entry.update(pid=proc.pid, resumed=True)
@@ -2052,13 +2071,16 @@ def cmd_build(spec, sequential, max_slices, wait=None):
             try:
                 rep = checked_report(run, m, run.root / f"issue-{m}", log)
             except BadReport as e:
+                dirty_tree = isinstance(e, Dirty)
                 if entry.get("resumed"):
-                    return halt(run, table, m, f"still no valid report after one resume: {e}")
+                    still = "its worktree still dirty" if dirty_tree else "still no valid report"
+                    return halt(run, table, m, f"{still} after one resume: {e}")
                 if not entry.get("session_id"):
                     return halt(run, table, m, f"{e}, and no session id to resume it with")
-                procs[m] = resume_for_report(run, m, entry, str(e))
+                procs[m] = resume_for_report(run, m, entry, str(e), dirty_tree)
                 write_agents(run, table)
-                print(f"resumed #{m}: {e}; implementer pid {procs[m].pid}, asked for its report only", flush=True)
+                asked = "asked to clear its worktree" if dirty_tree else "asked for its report only"
+                print(f"resumed #{m}: {e}; implementer pid {procs[m].pid}, {asked}", flush=True)
                 running.append(m)
                 continue
             except Mismatch as e:
@@ -3231,6 +3253,7 @@ def cmd_unblock(spec, m):
     if "agent:blocked" not in s["labels"]:
         raise Failed(f"#{m} is not blocked", REFUSE)
     remove_label(run, m, "agent:blocked")
+    refresh_issue(run, m)
     print(f"unblocked #{m}")
     return 0
 
@@ -3260,6 +3283,7 @@ def cmd_defer(spec, ms, why):
         gh(f"repos/{run.repo}/issues/{m}/comments", "--silent", "-f",
            f"body=drive-spec deferred this slice out of #{spec}'s run: {why}. It ships in a PR of its own; "
            f"remove `{DEFERRED}` to put it back.")
+        refresh_issue(run, m)
         print(f"deferred #{m}")
     return 0
 
