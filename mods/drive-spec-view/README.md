@@ -22,21 +22,22 @@ claude plugin test mods/drive-spec-view
 
 - `alt+cmd+r`, or Toggle drive-spec Run in the command palette, opens the view to the right of the focused pane, or closes it. The action is `drive_spec_view` in `rex/drive_spec_view.lua`.
 - **Which run:** it follows the pane it opened beside, reading that pane's folder every 5 seconds through the Rex API. The run shown is, first match wins:
-  1. the one whose status file names that pane in `pane`; of several, a `running` or `waiting` one, else the latest `updated_at`
-  2. the one `dispatch status --json` matches to that pane, by its `spec-<n>` or `drive-spec-<n>` label or title
+  1. the one you picked: in the run strip until `esc` or until it leaves the strip, in the picker until `esc`
+  2. of the runs that pane drove, a `running` or `waiting` one, else the latest `updated_at`. The pane's runs are those whose status file names it in `pane`, and those `dispatch status --json` matches to it by their `spec-<n>` or `drive-spec-<n>` label or title. Runs dispatch has acked count only when every one is acked.
   3. the repo's only `running` or `waiting` run
   
   With no match, it shows the picker.
-- **Picker:** `s` lists the runs as cards from `dispatch status --json` for the followed repo plus any `--repos`, waiting first, leaving out acked ones. `⏎` shows a run and holds it until `esc`.
+- **Picker:** `s` lists the runs as cards from `dispatch status --json` for the followed repo plus any `--repos`, waiting first, leaving out acked ones. `⏎` shows a run and holds it until `esc`. The picker covers the whole repo, the run strip only the followed pane.
 - **Layout:** a header, then cards, top to bottom:
   - **Header:** the spec number and title, and which pane it follows.
+  - **Run strip:** when the followed pane drove two or more runs that dispatch has not acked (all of them when dispatch can't be read), one chip per run, newest spec first: its state glyph (`●` running, `▲` waiting, `✗` halted, `⏸` paused, `✓` done), number and step, in its state's colour, the shown one inverted. It wraps when the chips don't fit. A run that starts waiting gets `▲` but does not take the view.
   - **Question:** a yellow card with the run's question while it waits on one, wrapped whole. A non-blocking note gets a grey card.
   - **Run:** the run's `state`, "step n of 11", `summary` and `next`. The time since `updated_at` sits in the card's border and turns red when a `running` run has been quiet for 10 minutes.
   - **Steps:** the 11 steps as a checklist: `✓` done, `▶` current in its state's colour, `○` to come. Two columns when the pane is wide enough.
   - **Progress:** a landed/total bar across the card, then the spec PR, base and spec branch.
   - **Slices:** one card per slice, in build order from `drive-spec plan <spec> --json`, run every 60 seconds and on `r`. Once every slice is closed the plan cannot change, so it is read once and then only on `r`. After a failed read, such as GitHub's rate limit, the next waits 10 minutes. A read may take up to 5 minutes before it counts as failed: one with no issue cache lists every issue in the repo. Each card is coloured by the slice's state, with its glyph and number in the top border and its state at the right: `✓` landed (with when, from `landed.jsonl`), `●` building, `⇄` merging, `◷` queued to integrate, `✗` halted (`agent:blocked`), `⏸` held, `◆` open PR, `◇` in flight, `○` todo with `after #…` for open blockers. The title wraps over up to 3 lines. A slice with an agent in the status file's `agents` map also shows the agent's role, the time since it started, and its last tool call from its log. The card is flagged `⚠ quiet` once the log has been silent for 5 minutes.
 - **Refresh:** the status file and logs are read every 2 seconds, dispatch every 10. After cleanup the logs are gone, so agent rows go, but the slices still come from the plan.
-- **Keys:** `↑↓`/`jk` or the wheel scroll, `⏎`/`o` open the spec PR (the spec issue before there is one), `l` tail the running agent's log in a split below (with several running, it asks which by number), `g` show the run's own Rex tab, `s` picker, `r` refresh, `q` close. Nothing in the run view is selected: a click on a `#` opens that issue or PR, and a click on an agent's `▸ log` tails its log.
+- **Keys:** `↑↓`/`jk` or the wheel scroll, `⏎`/`o` open the spec PR (the spec issue before there is one), `←→` or `tab`/`shift-tab` switch between the run strip's runs (a click on a chip does too), `l` tail the running agent's log in a split below (with several running, it asks which by number), `g` show the run's own Rex tab, `s` picker, `r` refresh, `q` close. Nothing in the run view is selected: a click on a `#` opens that issue or PR, and a click on an agent's `▸ log` tails its log.
 - It reads only the machine it runs on: in a session on a remote host, it opens there and shows that host's runs.
 
 The Rex server reads `init.lua` on its own machine, so add the action on each machine whose Rex server should have it, and run the reload there: `rex -S <host> config reload` is refused.

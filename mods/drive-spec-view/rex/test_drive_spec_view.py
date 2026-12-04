@@ -115,6 +115,24 @@ class PickTest(unittest.TestCase):
         two = {**self.RUNS, 8: {'state': 'waiting'}}
         self.assertEqual(v.pick_run(two, 'block:z', []), (None, None))
 
+    def test_the_strip_lists_the_panes_unacked_runs_newest_first(self):
+        runs = {497: {'pane': 'block:a', 'state': 'done', 'step': 'qa-pr'},
+                567: {'pane': 'block:a', 'state': 'running', 'step': 'build'},
+                300: {'pane': 'block:a', 'state': 'done'}, 6: {'pane': 'block:b', 'state': 'running'}}
+        rows = [{'spec': '300', 'acked': True}, {'spec': '42', 'pane': 'block:a', 'state': 'waiting', 'step': 'review'}]
+        self.assertEqual(v.strip_runs(runs, 'block:a', rows),
+                         [{'spec': 567, 'state': 'running', 'step': 'build'},
+                          {'spec': 497, 'state': 'done', 'step': 'qa-pr'},
+                          {'spec': 42, 'state': 'waiting', 'step': 'review'}])
+        self.assertEqual([r['spec'] for r in v.strip_runs(runs, 'block:a', [])], [567, 497, 300])
+
+    def test_an_acked_run_loses_to_an_unacked_one(self):
+        runs = {4: {'pane': 'block:a', 'state': 'done', 'updated_at': '2026-12-04T19:00:00Z'},
+                5: {'pane': 'block:a', 'state': 'done', 'updated_at': '2026-12-03T12:00:00Z'}}
+        self.assertEqual(v.pick_run(runs, 'block:a', [{'spec': '4', 'acked': True}]), (5, 'pane'))
+        self.assertEqual(v.pick_run(runs, 'block:a', [{'spec': '4', 'acked': True}, {'spec': '5', 'acked': True}]),
+                         (4, 'pane'))
+
     def test_picker_leaves_out_acked_and_fileless_rows_and_puts_waiting_first(self):
         rows = [{'spec': '1', 'state': 'running'}, {'spec': '2', 'state': 'done', 'acked': True},
                 {'spec': '3', 'state': None}, {'spec': '4', 'state': 'waiting'}]
@@ -223,6 +241,76 @@ class RenderTest(unittest.TestCase):
         self.assertIn(' running · build ', out)
         self.assertEqual(v.hit_at(v.render(m, 90)[0][spans[7][0] + 1], 5), ('choose', 7))
 
+
+class StripTest(unittest.TestCase):
+    STRIP = [{'spec': 567, 'state': 'running', 'step': 'build'}, {'spec': 497, 'state': 'done', 'step': 'qa-pr'},
+             {'spec': 42, 'state': 'waiting', 'step': 'review'}]
+
+    def test_one_chip_per_run_the_shown_one_inverted_and_none_for_a_single_run(self):
+        self.assertEqual(v.strip_lines(self.STRIP[:1], 567, 90), [])
+        lines = v.strip_lines(self.STRIP, 497, 90)
+        text = v.plain(lines[1])
+        for chip in (' ● #567 build ', ' ✓ #497 qa-pr ', ' ▲ #42 review '):
+            self.assertIn(chip, text)
+        shown = [s for s in lines[1] if s.hit == ('show', 497)]
+        self.assertEqual((shown[0].fg, shown[0].bg), ('ink', 'done'))
+        self.assertEqual(v.hit_at(lines[1], text.index('#567')), ('show', 567))
+
+    def test_chips_wrap_to_the_next_line(self):
+        lines = v.strip_lines(self.STRIP, 567, 34)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(v.cw(v.plain(l)) == 34 for l in lines))
+
+    def test_arrows_and_tab_are_keys(self):
+        self.assertEqual(v.parse_input('\x1b[C\x1b[D\t\x1b[Z'),
+                         [('key', 'right'), ('key', 'left'), ('key', 'tab'), ('key', 'backtab')])
+
+    def app(self, runs, rows=()):
+        a = v.App('block:a', None, [])
+        a.read_runs = lambda: runs
+        a.read_dispatch = lambda: list(rows)
+        a.fetch_plan = lambda spec, common: None
+        a.retick = a.tick
+        return a
+
+    def test_switching_cycles_the_strip_and_holds_until_the_run_leaves_it(self):
+        runs = {n: {'pane': 'block:a', 'state': st, 'common': '/nope'} for n, st in
+                ((567, 'running'), (497, 'done'), (42, 'waiting'))}
+        a = self.app(runs)
+        a.tick()
+        self.assertEqual(a.model['spec'], 567)
+        a.on_key('right', 20)
+        self.assertEqual(a.model['spec'], 497)
+        a.on_key('backtab', 20)
+        a.on_key('left', 20)
+        self.assertEqual(a.model['spec'], 42)
+        runs[567]['state'] = 'waiting'
+        a.tick()
+        self.assertEqual(a.model['spec'], 42)  # a run that starts waiting gets ▲ but not the view
+        del runs[42]
+        a.tick()
+        self.assertEqual(a.model['spec'], 567)
+        a.on_key('tab', 20)
+        a.on_key('esc', 20)
+        self.assertEqual(a.model['spec'], 567)
+
+    def test_acking_the_shown_run_lets_go_of_it_but_not_of_a_run_picked_with_s(self):
+        runs = {567: {'pane': 'block:a', 'state': 'running', 'common': '/nope'},
+                497: {'pane': 'block:a', 'state': 'done', 'common': '/nope'},
+                6: {'pane': 'block:b', 'state': 'done', 'common': '/nope'}}
+        rows = []
+        a = self.app(runs, rows)
+        a.read_dispatch = lambda: list(rows)
+        a.tick()
+        a.on_key('right', 20)
+        self.assertEqual(a.model['spec'], 497)
+        rows.append({'spec': '497', 'acked': True})
+        a.last_dispatch = 0.0
+        a.tick()
+        self.assertEqual(a.model['spec'], 567)
+        a.act(('choose', 6))
+        a.tick()
+        self.assertEqual(a.model['spec'], 6)
 
 class HelpersTest(unittest.TestCase):
     def test_github_url_reads_ssh_and_https_remotes(self):

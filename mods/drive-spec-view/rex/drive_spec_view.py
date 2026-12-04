@@ -232,16 +232,36 @@ def board_slices(plan, status, notes_dir, now, **io):
     return out
 
 
+def pane_runs(runs, block, dispatch_rows):
+    """The specs the followed block drove, as {spec: run}: its pane in a status file, else dispatch's match to it."""
+    out = {}
+    if not block:
+        return out
+    for n, r in runs.items():
+        if r.get('pane') == block and r.get('mux', 'rex') == 'rex':
+            out[n] = r
+    for row in dispatch_rows or []:
+        if row.get('pane') == block and str(row.get('spec', '')).isdigit():
+            n = int(row['spec'])
+            out.setdefault(n, runs.get(n) or {'state': row.get('state'), 'step': row.get('step')})
+    return out
+
+
+def strip_runs(runs, block, dispatch_rows):
+    """The chips above the run: the block's runs that dispatch has not acked, newest spec first."""
+    acked = {int(r['spec']) for r in dispatch_rows or [] if r.get('acked') and str(r.get('spec', '')).isdigit()}
+    mine = pane_runs(runs, block, dispatch_rows)
+    return [{'spec': n, 'state': mine[n].get('state') or '?', 'step': mine[n].get('step') or ''}
+            for n in sorted(mine, reverse=True) if n not in acked]
+
+
 def pick_run(runs, block, dispatch_rows):
     """The spec the followed block drives, and why: its pane in a status file, dispatch's match, or the only active run."""
-    if block:
-        mine = [(n, r) for n, r in runs.items() if r.get('pane') == block and r.get('mux', 'rex') == 'rex']
-        if mine:
-            # A pane can drive one run after another: the live one, else the latest.
-            return max(mine, key=lambda nr: (nr[1].get('state') in ACTIVE, nr[1].get('updated_at') or '', nr[0]))[0], 'pane'
-        for row in dispatch_rows or []:
-            if row.get('pane') == block and str(row.get('spec', '')).isdigit():
-                return int(row['spec']), 'pane'
+    mine = pane_runs(runs, block, dispatch_rows)
+    if mine:
+        live = {n: mine[n] for n in (r['spec'] for r in strip_runs(runs, block, dispatch_rows))} or mine
+        # A pane can drive one run after another: the live one, else the latest.
+        return max(live, key=lambda n: (live[n].get('state') in ACTIVE, live[n].get('updated_at') or '', n)), 'pane'
     active = [n for n, r in runs.items() if r.get('state') in ACTIVE]
     if len(active) == 1:
         return active[0], 'only active run'
@@ -476,6 +496,7 @@ SLICE_LOOK = {
     'open-pr': ('◆', 'suggestion'), 'in-flight': ('◇', 'suggestion'), 'todo': ('○', 'subtle'),
 }
 STEP_COL = 22
+STATE_GLYPH = {'running': '●', 'waiting': '▲', 'halted': '✗', 'paused': '⏸', 'done': '✓'}
 
 
 def step_rows(step, state, inner_width):
@@ -543,6 +564,29 @@ def logged_slices(slices):
     return [s['number'] for s in slices if (s.get('agent') or {}).get('log')]
 
 
+def strip_lines(strip, spec, width):
+    """One chip per run the followed pane drove, wrapped; none for a single run. The shown one is inverted."""
+    if len(strip) < 2:
+        return []
+    out, row, used = [], [Seg('   ')], 3
+    for r in strip:
+        color = STATE_COLOR.get(r['state'], 'inactive')
+        text = f' {STATE_GLYPH.get(r["state"], "?")} #{r["spec"]} {r["step"] or r["state"]} '
+        hit = ('show', r['spec'])
+        seg = Seg(text, fg='ink', bg=color, bold=True, hit=hit) if r['spec'] == spec else \
+            Seg(text, fg=color, hit=hit)
+        if used > 3 and used + 1 + cw(text) > width:
+            out.append(fit(row, width))
+            row, used = [Seg('   ')], 3
+        if used > 3:
+            row.append(Seg(' '))
+            used += 1
+        row.append(seg)
+        used += cw(text)
+    out.append(fit(row, width))
+    return [blank(width)] + out
+
+
 def render_run(model, width):
     st = model['status'] or {}
     url = github_url(st.get('repo'))
@@ -562,6 +606,7 @@ def render_run(model, width):
     for t in wrap(title, width - 4, 2):
         lines.append(fit([Seg('   ' + t, bold=True)], width))
     lines.append(fit([Seg('   ◎ ' + model['following'], dim=True, flex=True)], width))
+    lines += strip_lines(model.get('strip') or [], spec, width)
     lines.append(blank(width))
     head = len(lines)
 
@@ -698,8 +743,9 @@ def hit_at(line, col):
 # ── input ───────────────────────────────────────────────────────────────────
 
 MOUSE = re.compile(r'\x1b\[<(\d+);(\d+);(\d+)([Mm])')
-SEQUENCES = {'\x1b[5~': 'pgup', '\x1b[6~': 'pgdn', '\x1b[A': 'up', '\x1b[B': 'down', '\x1bOA': 'up', '\x1bOB': 'down'}
-SINGLE = {'\r': 'enter', '\n': 'enter', ' ': 'space', '\x1b': 'esc'}
+SEQUENCES = {'\x1b[5~': 'pgup', '\x1b[6~': 'pgdn', '\x1b[A': 'up', '\x1b[B': 'down', '\x1bOA': 'up', '\x1bOB': 'down',
+             '\x1b[C': 'right', '\x1b[D': 'left', '\x1bOC': 'right', '\x1bOD': 'left', '\x1b[Z': 'backtab'}
+SINGLE = {'\r': 'enter', '\n': 'enter', ' ': 'space', '\x1b': 'esc', '\t': 'tab'}
 
 
 def parse_input(data):
@@ -729,7 +775,7 @@ def parse_input(data):
 
 # ── the app ─────────────────────────────────────────────────────────────────
 
-RUN_HINTS = '⏎ open PR · l log · g go to run · s runs · r refresh · q quit · click a # to open it'
+RUN_HINTS = '⏎ open PR · ←→ switch run · l log · g go to run · s runs · r refresh · q quit · click a # to open it'
 PICK_HINTS = '↑↓ select · ⏎ show · esc follow · r refresh · q quit'
 
 
@@ -742,13 +788,14 @@ class App:
         self.cwd, self.common, self.lost = os.getcwd(), '', ''
         self.runs, self.dispatch_rows = {}, []
         self.chosen = None  # a spec picked by hand, overriding the follow
+        self.chosen_in_strip = False  # picked among the followed pane's runs: let go once it leaves them
         self.plan_for, self.plans_loading = None, set()
         self.last_plan, self.last_dispatch = 0.0, 0.0
         self.plan_failed = False
         self.pick_open = False  # the picker opened with s
         self.log_choice = []  # slices `l` asks between, while it asks
         self.model = {'spec': None, 'status': None, 'plan': None, 'slices': [], 'picker': [], 'picking': False,
-                      'selected': None, 'following': 'starting…', 'loading': False, 'error': None, 'now': time.time()}
+                      'selected': None, 'strip': [], 'following': 'starting…', 'loading': False, 'error': None, 'now': time.time()}
         self.scroll, self.follow_selection = 0, False  # scroll to the selection only once it is moved
         self.status_line = ('', 0.0)
         self.lines, self.spans, self.head = [], {}, 0
@@ -849,11 +896,15 @@ class App:
                 self.dispatch_rows = rows
         with self.lock:
             self.runs = runs
-            spec, why = (self.chosen, 'chosen') if self.chosen in runs else pick_run(runs, self.block, self.dispatch_rows)
-            if self.chosen is not None and self.chosen not in runs:
-                self.chosen = None
+            strip = strip_runs(runs, self.block, self.dispatch_rows)
+            if self.chosen is not None and (self.chosen not in runs or
+                                            self.chosen_in_strip and self.chosen not in [r['spec'] for r in strip]):
+                self.chosen, self.chosen_in_strip = None, False
+            spec, why = (self.chosen, 'chosen') if self.chosen is not None else \
+                pick_run(runs, self.block, self.dispatch_rows)
             m = self.model
             m['picker'] = picker_rows(self.dispatch_rows, runs)
+            m['strip'] = strip
             where = os.path.basename(repo_root(self.common)) if self.common else os.path.basename(self.cwd)
             m['following'] = self.lost or {'pane': f'{where} · the run in the followed pane',
                                   'only active run': f'{where} · the only active run',
@@ -966,11 +1017,29 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def choose(self, spec):
+    def choose(self, spec, in_strip=False):
         with self.lock:
-            self.chosen, self.pick_open = spec, False
+            self.chosen, self.chosen_in_strip, self.pick_open = spec, in_strip, False
             self.model['picking'] = False
-        self.refresh()
+        self.retick()
+
+    def retick(self):
+        """A tick now, off the input thread: the new spec's plan loads as it would on a follow."""
+        def work():
+            try:
+                self.tick()
+            except Exception as err:
+                self.say(f'refresh failed: {err}')
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def switch(self, step):
+        """Shows the next or previous of the followed pane's runs."""
+        order = [r['spec'] for r in self.model['strip']]
+        if len(order) < 2:
+            return
+        i = order.index(self.model['spec']) if self.model['spec'] in order else -1
+        self.choose(order[(i + step) % len(order)], in_strip=True)
 
     def act(self, hit):
         kind = hit[0]
@@ -982,6 +1051,8 @@ class App:
             self.tail_log(hit[1])
         elif kind == 'choose':
             self.choose(hit[1])
+        elif kind == 'show':
+            self.choose(hit[1], in_strip=True)
 
     def order(self):
         return [r['spec'] for r in self.model['picker']]
@@ -1026,11 +1097,13 @@ class App:
                 m['picking'] = m['spec'] is None
                 m['selected'] = None
             elif self.chosen is not None:
-                self.chosen = None
+                self.chosen, self.chosen_in_strip = None, False
                 self.refresh()
         elif m['picking']:
             if key in ('enter', 'o') and m['selected'] is not None:
                 self.choose(m['selected'])
+        elif key in ('right', 'tab', 'left', 'backtab'):
+            self.switch(1 if key in ('right', 'tab') else -1)
         elif key == 'g':
             self.go_to_run()
         elif key in ('enter', 'o'):
