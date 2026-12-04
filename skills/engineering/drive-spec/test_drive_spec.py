@@ -575,7 +575,6 @@ class IssueCache(Cli):
         self.assertIn("#12", out.stdout)
         self.assertNotIn("#11", out.stdout)
 
-
     def test_an_unblocked_slice_stays_unblocked_while_the_list_lags(self):
         self.run_ds("gate", "10", GATE)
         self.run_ds("plan", "10")
@@ -1168,6 +1167,7 @@ class Brief(unittest.TestCase):
         self.assertNotIn("carry on", b)
         self.assertNotIn("prove it", b)
         self.assertIn("`proof` is `null`.", b)
+        self.assertIn("before you report, `git status --short` must print nothing", b)
         self.assertNotRegex(b, r"<(?!report>)[a-z][a-z ]*>|<If ")
 
     def test_a_tracker_key_is_named_for_citing(self):
@@ -1419,6 +1419,10 @@ if "--resume" in sys.argv:
         result(session, block(head(), "green", verify()))
     elif mode == "dirty-stays":
         result(session, block(head(), "green", f"green {head()[:12]} (already verified)"))
+    elif mode == "none-then-dirty":
+        line = verify()
+        open("rewritten.txt", "w").close()
+        result(session, block(head(), "green", line))
     else:
         result(session, block(head(), "green", verify()) if mode == "malformed" else "I have nothing more to add.")
     sys.exit(0)
@@ -1464,7 +1468,7 @@ if mode.startswith("dirty"):
     open("rewritten.txt", "w").close()
 if mode != "green" and mode != "bodied":
     verdict = "red" if mode == "red" else "green"
-    text = {"none": "Built it.", "malformed": "Built it.\n\n<report>{not json}</report>"}.get(mode)
+    text = {"none": "Built it.", "none-then-dirty": "Built it.", "malformed": "Built it.\n\n<report>{not json}</report>"}.get(mode)
     result(f"sess-{m}", text or f"Built it.\n\n{block(sha, verdict, line)}")
     sys.exit(0)
 report = {"sha": sha, "verdict": "green", "verdictLine": line, "deviations": [f"kept the old flag for #{m}"],
@@ -1695,6 +1699,14 @@ class Build(BuildCase):
         out = self.run_ds("build", "10", "--sequential")
         self.assertIn("asked to clear its worktree", out.stdout)
         self.assert_halted(out, 11, "its worktree still dirty after one resume", "work-11.txt")
+        self.assertEqual((len(self.resumes(11)), self.gh_state()["pulls"]), (1, []))
+
+    def test_a_dirty_worktree_after_a_resume_for_the_report_halts_naming_that_resume(self):
+        self.mode(11, "none-then-dirty")
+        out = self.run_ds("build", "10", "--sequential")
+        self.assertIn("asked for its report only", out.stdout)
+        self.assert_halted(out, 11, "its worktree dirty after one resume, which asked for its report only",
+                           "rewritten.txt")
         self.assertEqual((len(self.resumes(11)), self.gh_state()["pulls"]), (1, []))
 
     def test_still_no_report_after_the_resume_halts_naming_the_log(self):
