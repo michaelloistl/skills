@@ -4,7 +4,8 @@
 Follows one Rex block (--block, the pane it was split from) and shows the run that
 pane drives: its step, state, question, and each slice with the agent building it.
 Read-only. Reads only this machine: the run's status file, notes and agent logs,
-`drive-spec plan --json` for the slices and `dispatch status --json` for the picker.
+`drive-spec plan --json` for the slices, `dispatch status --json` for the picker, and
+`gh pr view` for the spec PR's state.
 """
 
 import argparse
@@ -209,6 +210,37 @@ def plan_due(fetched, plan, failed, last, now):
     return now - last > (PLAN_RETRY_S if failed else PLAN_S)
 
 
+def pr_due(entry, now):
+    """Whether to read a PR's state again: never once merged or closed, else every minute, or 10 after a failed read."""
+    if not entry:
+        return True
+    pr = entry.get('pr') or {}
+    if pr.get('state') in ('MERGED', 'CLOSED'):
+        return False
+    return now - entry['at'] > (PLAN_RETRY_S if entry.get('failed') else PLAN_S)
+
+
+def pr_look(pr, now):
+    """A PR's state as (word, colour, ago): merged, closed, draft, approved, changes requested, or open."""
+    if not pr:
+        return None
+    state = pr.get('state')
+    if state == 'MERGED':
+        at = parse_time(pr.get('mergedAt') or '')
+        return 'merged', 'merged', ago(now - at) if at else None
+    if state == 'CLOSED':
+        at = parse_time(pr.get('closedAt') or '')
+        return 'closed', 'error', ago(now - at) if at else None
+    if pr.get('isDraft'):
+        return 'draft', 'inactive', None
+    review = pr.get('reviewDecision')
+    if review == 'APPROVED':
+        return 'approved', 'success', None
+    if review == 'CHANGES_REQUESTED':
+        return 'changes requested', 'warning', None
+    return 'open', 'suggestion', None
+
+
 def board_slices(plan, status, notes_dir, now, **io):
     """The slices in build order, each with its board state and agent; the agents map alone without a plan."""
     agents = (status or {}).get('agents') or {}
@@ -251,8 +283,8 @@ def strip_runs(runs, block, dispatch_rows):
     """The chips above the run: the block's runs that dispatch has not acked, newest spec first."""
     acked = {int(r['spec']) for r in dispatch_rows or [] if r.get('acked') and str(r.get('spec', '')).isdigit()}
     mine = pane_runs(runs, block, dispatch_rows)
-    return [{'spec': n, 'state': mine[n].get('state') or '?', 'step': mine[n].get('step') or ''}
-            for n in sorted(mine, reverse=True) if n not in acked]
+    return [{'spec': n, 'state': mine[n].get('state') or '?', 'step': mine[n].get('step') or '',
+             'pr_url': mine[n].get('pr_url')} for n in sorted(mine, reverse=True) if n not in acked]
 
 
 def pick_run(runs, block, dispatch_rows):
@@ -564,14 +596,19 @@ def logged_slices(slices):
     return [s['number'] for s in slices if (s.get('agent') or {}).get('log')]
 
 
-def strip_lines(strip, spec, width):
-    """One chip per run the followed pane drove, wrapped; none for a single run. The shown one is inverted."""
+def strip_lines(strip, spec, width, prs=None, now=0):
+    """One chip per run the followed pane drove, wrapped; none for a single run. The shown one is inverted. A run
+    whose spec PR is merged or closed says so in place of its step."""
     if len(strip) < 2:
         return []
     out, row, used = [], [Seg('   ')], 3
     for r in strip:
         color = STATE_COLOR.get(r['state'], 'inactive')
-        text = f' {STATE_GLYPH.get(r["state"], "?")} #{r["spec"]} {r["step"] or r["state"]} '
+        word = r['step'] or r['state']
+        look = pr_look((prs or {}).get(r.get('pr_url')), now)
+        if look and look[0] in ('merged', 'closed'):
+            word, color = f'PR {look[0]}', look[1]
+        text = f' {STATE_GLYPH.get(r["state"], "?")} #{r["spec"]} {word} '
         hit = ('show', r['spec'])
         seg = Seg(text, fg='ink', bg=color, bold=True, hit=hit) if r['spec'] == spec else \
             Seg(text, fg=color, hit=hit)
@@ -598,15 +635,22 @@ def render_run(model, width):
     title = (model.get('plan') or {}).get('title') or ''
     inner_w = width - 6
 
+    pr = re.search(r'/pull/(\d+)', st.get('pr_url') or '')
+    look = pr_look((model.get('prs') or {}).get(st.get('pr_url')), now) if pr else None
+    pr_head = [Seg('  '), chip(f'PR #{pr.group(1)} {look[0]}', look[1])] + \
+        ([Seg(f' {look[2]} ago', fg=look[1])] if look[2] else []) if look else []
+    for seg in pr_head:
+        seg.hit, seg.link = ('open', st['pr_url']), st['pr_url']
     lines = [fit([Seg(' ⚙ ', fg='claude', bold=True),
                   Seg(f'spec #{spec}', fg='claude', bold=True, hit=('open', spec_url) if spec_url else None,
                       link=spec_url),
+                  *pr_head,
                   Seg('', fill=True), Seg('↻ loading… ' if model['loading'] else '↻ ', dim=True, hit=('refresh',))],
                  width)]
     for t in wrap(title, width - 4, 2):
         lines.append(fit([Seg('   ' + t, bold=True)], width))
     lines.append(fit([Seg('   ◎ ' + model['following'], dim=True, flex=True)], width))
-    lines += strip_lines(model.get('strip') or [], spec, width)
+    lines += strip_lines(model.get('strip') or [], spec, width, model.get('prs'), now)
     lines.append(blank(width))
     head = len(lines)
 
@@ -640,14 +684,16 @@ def render_run(model, width):
 
     slices = model['slices']
     landed = sum(s['state'] == 'landed' for s in slices)
-    pr = re.search(r'/pull/(\d+)', st.get('pr_url') or '')
     inner = []
     if slices:
         label = f'  {landed}/{len(slices)} landed'
         inner += [[Seg(bar(landed, len(slices), max(4, inner_w - cw(label))), fg=color), Seg(label, bold=True)], []]
     if pr:
+        state_segs = [Seg('  '), chip(look[0].upper(), look[1])] + \
+            ([Seg(f'  {look[2]} ago', fg='subtle')] if look[2] else []) if look else []
         inner.append([Seg('PR      ', fg='subtle'),
-                      Seg(f'#{pr.group(1)}', fg='suggestion', bold=True, hit=('open', st['pr_url']), link=st['pr_url'])])
+                      Seg(f'#{pr.group(1)}', fg='suggestion', bold=True, hit=('open', st['pr_url']), link=st['pr_url']),
+                      *state_segs])
     if st.get('base'):
         inner.append([Seg('base    ', fg='subtle'), Seg(st['base'])])
     if st.get('branch'):
@@ -790,12 +836,13 @@ class App:
         self.chosen = None  # a spec picked by hand, overriding the follow
         self.chosen_in_strip = False  # picked among the followed pane's runs: let go once it leaves them
         self.plan_for, self.plans_loading = None, set()
+        self.prs, self.prs_loading = {}, set()  # spec PR url: {'pr', 'at', 'failed'}
         self.last_plan, self.last_dispatch = 0.0, 0.0
         self.plan_failed = False
         self.pick_open = False  # the picker opened with s
         self.log_choice = []  # slices `l` asks between, while it asks
         self.model = {'spec': None, 'status': None, 'plan': None, 'slices': [], 'picker': [], 'picking': False,
-                      'selected': None, 'strip': [], 'following': 'starting…', 'loading': False, 'error': None, 'now': time.time()}
+                      'selected': None, 'strip': [], 'prs': {}, 'following': 'starting…', 'loading': False, 'error': None, 'now': time.time()}
         self.scroll, self.follow_selection = 0, False  # scroll to the selection only once it is moved
         self.status_line = ('', 0.0)
         self.lines, self.spans, self.head = [], {}, 0
@@ -882,6 +929,28 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def fetch_pr(self, url):
+        """Reads a spec PR's state with gh, off the tick thread."""
+        if url in self.prs_loading:
+            return
+        self.prs_loading.add(url)
+
+        def work():
+            pr, failed = None, False
+            try:
+                pr = json.loads(run(['gh', 'pr', 'view', url, '--json', 'state,isDraft,mergedAt,closedAt,reviewDecision'],
+                                    timeout=30))
+            except (RuntimeError, ValueError):
+                failed = True
+            with self.lock:
+                self.prs_loading.discard(url)
+                old = (self.prs.get(url) or {}).get('pr')
+                self.prs[url] = {'pr': pr or old, 'at': time.time(), 'failed': failed}
+                self.model['prs'] = {u: e['pr'] for u, e in self.prs.items() if e['pr']}
+            self.wake()
+
+        threading.Thread(target=work, daemon=True).start()
+
     def tick(self):
         """One pass: status files every time, dispatch and the plan when due."""
         now = time.time()
@@ -919,6 +988,10 @@ class App:
             m['now'] = now
             due = r and plan_due(self.plan_for == spec, m['plan'], self.plan_failed, self.last_plan, now)
             common = r['common'] if r else None
+            urls = {x.get('pr_url') for x in [r or {}, *strip]} - {None, ''}
+            prs_due = [u for u in urls if pr_due(self.prs.get(u), now)]
+        for url in prs_due:
+            self.fetch_pr(url)
         if due:
             self.plan_for = spec
             self.fetch_plan(spec, common)

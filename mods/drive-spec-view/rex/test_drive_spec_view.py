@@ -120,7 +120,7 @@ class PickTest(unittest.TestCase):
                 567: {'pane': 'block:a', 'state': 'running', 'step': 'build'},
                 300: {'pane': 'block:a', 'state': 'done'}, 6: {'pane': 'block:b', 'state': 'running'}}
         rows = [{'spec': '300', 'acked': True}, {'spec': '42', 'pane': 'block:a', 'state': 'waiting', 'step': 'review'}]
-        self.assertEqual(v.strip_runs(runs, 'block:a', rows),
+        self.assertEqual([{k: r[k] for k in ('spec', 'state', 'step')} for r in v.strip_runs(runs, 'block:a', rows)],
                          [{'spec': 567, 'state': 'running', 'step': 'build'},
                           {'spec': 497, 'state': 'done', 'step': 'qa-pr'},
                           {'spec': 42, 'state': 'waiting', 'step': 'review'}])
@@ -270,6 +270,7 @@ class StripTest(unittest.TestCase):
         a.read_runs = lambda: runs
         a.read_dispatch = lambda: list(rows)
         a.fetch_plan = lambda spec, common: None
+        a.fetch_pr = lambda url: None
         a.retick = a.tick
         return a
 
@@ -311,6 +312,45 @@ class StripTest(unittest.TestCase):
         a.act(('choose', 6))
         a.tick()
         self.assertEqual(a.model['spec'], 6)
+
+class PrTest(unittest.TestCase):
+    URL = 'https://github.com/o/r/pull/506'
+    MERGED = {'state': 'MERGED', 'isDraft': False, 'mergedAt': iso(NOW - 2 * 86400), 'closedAt': iso(NOW - 2 * 86400),
+              'reviewDecision': ''}
+
+    def test_the_state_reads_merged_closed_draft_review_or_open(self):
+        self.assertEqual(v.pr_look(self.MERGED, NOW), ('merged', 'merged', '2d'))
+        self.assertEqual(v.pr_look({'state': 'CLOSED', 'closedAt': None}, NOW), ('closed', 'error', None))
+        self.assertEqual(v.pr_look({'state': 'OPEN', 'isDraft': True}, NOW)[0], 'draft')
+        self.assertEqual(v.pr_look({'state': 'OPEN', 'reviewDecision': 'APPROVED'}, NOW)[0], 'approved')
+        self.assertEqual(v.pr_look({'state': 'OPEN', 'reviewDecision': 'CHANGES_REQUESTED'}, NOW)[0],
+                         'changes requested')
+        self.assertEqual(v.pr_look({'state': 'OPEN', 'reviewDecision': ''}, NOW)[0], 'open')
+        self.assertIsNone(v.pr_look(None, NOW))
+
+    def test_a_merged_or_closed_pr_is_read_once(self):
+        self.assertTrue(v.pr_due(None, NOW))
+        self.assertFalse(v.pr_due({'pr': self.MERGED, 'at': 0}, NOW))
+        self.assertTrue(v.pr_due({'pr': {'state': 'OPEN'}, 'at': NOW - v.PLAN_S - 1}, NOW))
+        self.assertFalse(v.pr_due({'pr': None, 'at': NOW - v.PLAN_S - 1, 'failed': True}, NOW))
+
+    def test_the_header_progress_and_strip_show_a_merged_pr(self):
+        m = RenderTest.model(RenderTest(), status={'pr_url': self.URL, 'state': 'done'}, prs={self.URL: self.MERGED},
+                             strip=[{'spec': 9, 'state': 'running', 'step': 'build', 'pr_url': None},
+                                    {'spec': 7, 'state': 'done', 'step': 'qa-pr', 'pr_url': self.URL}])
+        lines, _, _ = v.render(m, 90)
+        out = [v.plain(l) for l in lines]
+        self.assertIn(' PR #506 merged  2d ago', out[0])
+        self.assertTrue(any('#506   MERGED   2d ago' in l for l in out), out)
+        self.assertTrue(any(' ✓ #7 PR merged ' in l for l in out), out)
+        self.assertEqual(v.hit_at(lines[0], out[0].index('PR #506')), ('open', self.URL))
+
+    def test_an_unread_pr_shows_just_its_number(self):
+        m = RenderTest.model(RenderTest(), status={'pr_url': self.URL})
+        out = '\n'.join(v.plain(l) for l in v.render(m, 90)[0])
+        self.assertNotIn('PR #506', out)
+        self.assertIn('#506', out)
+
 
 class HelpersTest(unittest.TestCase):
     def test_github_url_reads_ssh_and_https_remotes(self):
