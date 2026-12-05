@@ -2348,13 +2348,16 @@ COVERAGE_ARROW = re.compile(r"\s*(?:→|->)\s*")
 COVERAGE_SLICE_NOTE = r"#\d+(?:\s+\([^()]*\))?"
 COVERAGE_SLICES = re.compile(rf"({COVERAGE_SLICE_NOTE}(?:\s*(?:,|\band\b)\s*{COVERAGE_SLICE_NOTE})*)(?:\s+\(.*\))?")
 COVERAGE_KEYWORD = re.compile(r"(unmapped|every slice)(?:\s+\(.*\))?", re.I)
+COVERAGE_SLICE = re.compile(r"(#\d+)(?:\s+\(([^()]*)\))?")
+SET_ASIDE = re.compile(r"\s*(?:deferred|out of scope)\b", re.I)
 QUESTION_LINE = re.compile(r"^\s*[-*]\s+(Q\d+):\s*(.+?)\s*$")
 
 
 def coverage_target(text):
     """A coverage line's target in its canonical form, its trailing `(note)` dropped; None when it fits no form."""
     if m := COVERAGE_SLICES.fullmatch(text):
-        return ", ".join(re.findall(r"#\d+(?![^()]*\))", m.group(1)))
+        owners = [ref for ref, note in COVERAGE_SLICE.findall(m.group(1)) if not SET_ASIDE.match(note)]
+        return ", ".join(owners) if owners else f"out of scope: {text}"
     if m := COVERAGE_KEYWORD.fullmatch(text):
         return m.group(1).lower()
     if text.lower().startswith(("out of scope:", "done on base:")):
@@ -2389,7 +2392,7 @@ def coverage(run):
 
 def owned_requirements(run, m):
     return [req for req, target in coverage(run)[0]
-            if target == "every slice" or f"#{m}" in re.findall(r"#\d+", target)]
+            if target == "every slice" or target.startswith("#") and f"#{m}" in re.findall(r"#\d+", target)]
 
 
 def questions(run):
@@ -2498,6 +2501,12 @@ def cmd_explored(spec, check=False):
     slices = {f"#{x['number']}" for x in plan["slices"]}
     strays = sorted({ref for _, target in pairs if target.startswith("#")
                      for ref in re.findall(r"#\d+", target)} - slices)
+    deferred = [ref for ref in strays if int(ref[1:]) in plan.get("deferred", [])]
+    if deferred:
+        names = ", ".join(deferred)
+        raise Failed(f"coverage.md maps requirements to {names}, deferred out of this run: map each to the slice "
+                     f"that builds it here, or set it aside, `→ out of scope: deferred {deferred[0]} …` or "
+                     f"`→ #<m> (note) and {deferred[0]} (deferred)`", REFUSE)
     if strays:
         raise Failed(f"coverage.md names {', '.join(strays)}, not slices of #{spec}", REFUSE)
     if check:

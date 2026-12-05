@@ -2986,6 +2986,27 @@ class Boundaries(DispatcherCase):
         self.write_explore("- Export to CSV → #99\n")
         self.assertIn("names #99, not slices of #10", self.run_ds("explored", "10").stderr)
 
+    def defer_12(self):
+        self.edit_state(lambda st: st["issues"]["12"].update(labels=st["issues"]["12"].get("labels", [])
+                                                              + ["agent:deferred"]))
+        self.run_ds("gate", "10", GATE)
+
+    def test_explored_reads_a_deferred_slice_set_aside(self):
+        self.defer_12()
+        self.write_explore("- Export → #11\n"
+                           "- Route → out of scope: deferred #12 to its own PR (Q2)\n"
+                           "- Import → #11 (window) and #12 (deferred: door side)\n"
+                           "- Sync → #12 (out of scope: ships alone)\n")
+        out = self.run_ds("explored", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_explored_refuses_a_deferred_slice_as_an_owner(self):
+        self.defer_12()
+        self.write_explore("- Export → #11\n- Import → #11 (window) and #12 (door)\n")
+        out = self.run_ds("explored", "10")
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("maps requirements to #12, deferred out of this run", out.stderr)
+
     def test_explored_reads_notes_inner_arrows_and_every_slice(self):
         self.run_ds("gate", "10", GATE)
         self.write_explore("- Export to CSV → #11 (the slice keeps the existing count)\n"
