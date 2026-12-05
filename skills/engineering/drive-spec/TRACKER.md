@@ -16,7 +16,7 @@ REST reports state in lowercase: `open`, `closed`. The issues endpoints also ret
 
 - **Spec**: identified structurally: it has tracer-bullets and no `## Parent` of its own. Title and labels do not matter.
 - **Discovery** lists every issue and filters locally, never the search endpoint: search indexes lag, and a ticket written seconds ago must be found.
-- **Membership**: a slice is an issue whose first `#N` under `## Parent` is the spec. Textual only: a native sub-issue without `## Parent` is printed as invisible and never built.
+- **Membership**: a slice is a native sub-issue of the spec (`issues/<spec>/sub_issues`, paginated, read afresh on every plan; an issue's `parent_issue_url` keeps it in the issue cache), or an issue whose first `#N` under `## Parent` is the spec. Either one suffices: the union is the spec's slices.
 - **Blockers**: the refs that open a blocker line, and each open slice's GitHub blocked-by dependencies (`issues/<m>/dependencies/blocked_by`, read afresh on every plan). Blockers that are slices of this spec order the build. Any other is **outside** the spec: it orders nothing, and while it is open the slice is `waiting`.
 - **Blocker line**: under `## Blocked by`, a list item (`-`, `*`, `+` or `1.`, an optional `[ ]`) whose text starts with a ref, or a line of refs and nothing else; anywhere in the body, a line starting `Blocked by:` (bold or not) followed by a ref. Its blockers are the run of refs at that start, joined by `,`, `&`, `and` or spaces: `- #3, #4: the schema, unlike #6` names #3 and #4. Every other `#<n>` is prose, under `## Blocked by` or not: `#570 lands in either order` blocks nothing.
 - **Outside blockers closed**: `start` of a slice with any blocker outside the spec first merges `origin/<base>` into the spec branch and pushes it, as `drive-spec sync-base` does, so the slice builds on what closed its blocker. A conflict refuses, naming the merger and `sync-base` to run before `build` again.
@@ -26,7 +26,7 @@ REST reports state in lowercase: `open`, `closed`. The issues endpoints also ret
 
 ## Labels
 
-Created on first use, never assumed. `agent:in-progress` (green) goes on in `drive-spec start` and comes off in `drive-spec land` or `drive-spec halt`. `agent:blocked` (red) goes on in `drive-spec halt`; `drive-spec unblock <spec> <m>` removes it once the operator says the slice is fixed, and until then `frontier` and `start` refuse to go on. `agent:deferred` (light blue) goes on in `drive-spec defer`: the plan leaves the slice out, as if it named no parent, and the operator removes it by hand to put the slice back.
+Created on first use, never assumed. `agent:in-progress` (green) goes on in `drive-spec start` and comes off in `drive-spec land` or `drive-spec halt`. `agent:blocked` (red) goes on in `drive-spec halt`; `drive-spec unblock <spec> <m>` removes it once the operator says the slice is fixed, and until then `frontier` and `start` refuse to go on. `agent:deferred` (light blue) goes on in `drive-spec defer`: the plan leaves the slice out, as if it were no slice, and the operator removes it by hand to put the slice back.
 
 ## Progress comment
 

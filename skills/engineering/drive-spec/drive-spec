@@ -85,6 +85,12 @@ def parent_of(body):
     return int(m.group(1)) if m else None
 
 
+def is_slice(i, spec):
+    """A slice of `spec`: its native sub-issue, or an issue naming it first under `## Parent`."""
+    return (i.get("pull_request") is None and i["number"] != spec
+            and spec in (i.get("parent"), parent_of(i.get("body"))))
+
+
 def blockers_of(body):
     runs = [m.group(1) for line in sections(body).get("blocked by", "").split("\n")
             for m in [BLOCKER_ITEM.match(line) or BLOCKER_BARE.match(line)] if m]
@@ -131,13 +137,13 @@ def cycle_members(edges, nodes):
 DEFERRED = "agent:deferred"
 
 
-def build_plan(spec, issues, heads, open_prs, sub_issues=(), held_label=None, cloud=False, native_blockers=None,
+def build_plan(spec, issues, heads, open_prs, held_label=None, cloud=False, native_blockers=None,
                outside_states=None):
     """The run's plan from tracker and branch facts alone.
 
-    spec: the spec issue; issues: every issue whose body may reference it;
+    spec: the spec issue; issues: every issue whose body may reference it, and its native sub-issues;
     heads: branch names on origin; open_prs: head refs of open PRs into the spec branch;
-    sub_issues: native sub-issue numbers of the spec; native_blockers: a slice's GitHub blocked-by issues, by slice;
+    native_blockers: a slice's GitHub blocked-by issues, by slice;
     outside_states: `open` or `closed` for blockers outside the spec, any one missing read as open.
     """
     native_blockers, outside_states = native_blockers or {}, outside_states or {}
@@ -152,13 +158,11 @@ def build_plan(spec, issues, heads, open_prs, sub_issues=(), held_label=None, cl
         plan["refuse"] = f"#{n} has a ## Parent of its own (#{own_parent}): it is a slice, not a spec"
         return plan
 
-    named = {i["number"]: i for i in issues
-             if i.get("pull_request") is None and i["number"] != n and parent_of(i.get("body")) == n}
+    named = {i["number"]: i for i in issues if is_slice(i, n)}
     plan["deferred"] = sorted(m for m, i in named.items() if DEFERRED in i.get("labels", []))
     slices = {m: i for m, i in named.items() if m not in plan["deferred"]}
-    plan["invisible"] = sorted(set(sub_issues) - set(named))
     if not slices:
-        plan["refuse"] = f"#{n} has no tracer-bullets: no issue names it first under ## Parent"
+        plan["refuse"] = f"#{n} has no tracer-bullets: no sub-issue, and no issue names it first under ## Parent"
         return plan
 
     edges, external = {}, {}
@@ -243,9 +247,6 @@ def render(plan):
     if plan.get("deferred"):
         lines.append(f"deferred ({DEFERRED}, ships in its own PR, not built): "
                      + ", ".join(f"#{m}" for m in plan["deferred"]))
-    if plan["invisible"]:
-        lines.append("invisible (sub-issue without ## Parent, not built): "
-                     + ", ".join(f"#{m}" for m in plan["invisible"]))
     return "\n".join(lines)
 
 
@@ -363,7 +364,8 @@ class Run:
 CACHE_SKEW_SECONDS = 300
 
 
-ISSUE_JQ = "{number,title,body,state,pull_request,updated_at,labels: [.labels[].name]}"
+ISSUE_JQ = ("{number,title,body,state,pull_request,updated_at,labels: [.labels[].name], "
+            "parent: ((.parent_issue_url // \"\") | split(\"/\") | last | tonumber? // null)}")
 
 
 def fold_issues(spec, known, issues):
@@ -373,7 +375,7 @@ def fold_issues(spec, known, issues):
         old = known.get(i["number"])
         if old and (old.get("updated_at") or "") > (i.get("updated_at") or ""):
             continue
-        if f"#{spec}" in (i.get("body") or ""):
+        if f"#{spec}" in (i.get("body") or "") or i.get("parent") == spec:
             known[i["number"]] = i
         else:
             known.pop(i["number"], None)
@@ -441,24 +443,30 @@ def refresh_issue(run, m):
 def fetch(run):
     spec, repo = run.spec, run.repo
     spec_issue = json.loads(gh(f"repos/{repo}/issues/{spec}", "--jq", "{number,title,body,state,pull_request}"))
-    issues = spec_issues(run)
-    heads = run.heads()
+    known = {i["number"]: i for i in spec_issues(run)}
     try:
-        sub_issues = [i["number"] for i in json_lines(gh(
-            "--paginate", f"repos/{repo}/issues/{spec}/sub_issues", "--jq", ".[] | {number}"))]
-    except Failed:
-        sub_issues = []
+        subs = json_lines(gh("--paginate", f"repos/{repo}/issues/{spec}/sub_issues", "--jq", f".[] | {ISSUE_JQ}"))
+    except Failed as e:
+        if "404" not in str(e):
+            raise
+        subs = []
+    for i in subs:
+        old = known.get(i["number"])
+        if not old or (old.get("updated_at") or "") <= (i.get("updated_at") or ""):
+            known[i["number"]] = dict(i, parent=spec)
+        else:
+            known[i["number"]] = dict(old, parent=spec)
+    heads = run.heads()
     spec_branch = next((h for h in heads if h.startswith(f"agent/local-spec-{spec}-")), None)
     open_prs = run.prs("open", spec_branch) if spec_branch else []
-    return spec_issue, issues, heads, open_prs, sub_issues
+    return spec_issue, list(known.values()), heads, open_prs
 
 
 def blocker_facts(run, issues):
     """Each open slice's GitHub blocked-by issues, and the state of every blocker of an open slice outside the spec.
     Read afresh on each plan: adding a dependency need not move an issue's `updated_at`, which the cache keys on."""
     known = {i["number"]: i for i in issues}
-    slices = {m: i for m, i in known.items() if i.get("pull_request") is None and m != run.spec
-              and parent_of(i.get("body")) == run.spec and DEFERRED not in i.get("labels", [])}
+    slices = {m: i for m, i in known.items() if is_slice(i, run.spec) and DEFERRED not in i.get("labels", [])}
     native, states = {}, {}
     for m, i in sorted(slices.items()):
         if i.get("state") == "closed":

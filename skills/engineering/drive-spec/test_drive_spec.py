@@ -154,9 +154,14 @@ class Order(unittest.TestCase):
         p = plan([issue(11, 10), issue(12, 100)])
         self.assertEqual(numbers(p), [11])
 
-    def test_sub_issue_without_parent_is_invisible(self):
-        p = plan([issue(11, 10)], sub_issues=[11, 15])
-        self.assertEqual(p["invisible"], [15])
+    def test_native_sub_issue_without_parent_section_is_a_slice(self):
+        p = plan([issue(11, 10), dict(issue(15, blocked=[11]), parent=10), dict(issue(16), parent=99)])
+        self.assertEqual(numbers(p), [11, 15])
+        self.assertEqual(p["slices"][1]["blockers"], [11])
+
+    def test_native_sub_issues_alone_make_a_spec(self):
+        p = plan([dict(issue(11), parent=10), dict(issue(12, blocked=[11]), parent=10)])
+        self.assertEqual((p["refuse"], numbers(p)), (None, [11, 12]))
 
 
 class States(unittest.TestCase):
@@ -183,8 +188,8 @@ class States(unittest.TestCase):
         self.assertEqual(states(plan(issues, held_label="needs:desktop", cloud=False)), {11: "todo", 12: "closed"})
 
     def test_deferred_slice_leaves_the_plan(self):
-        p = plan([issue(11, 10, labels=["agent:deferred"]), issue(12, 10, [11])], sub_issues=[11, 12])
-        self.assertEqual((numbers(p), p["deferred"], p["invisible"]), ([12], [11], []))
+        p = plan([issue(11, 10, labels=["agent:deferred"]), dict(issue(12, 10, [11]), parent=10)])
+        self.assertEqual((numbers(p), p["deferred"]), ([12], [11]))
         self.assertIn("deferred (agent:deferred, ships in its own PR, not built): #11", ds.render(p))
 
     def test_two_spec_branches_fail(self):
@@ -300,7 +305,8 @@ elif len(parts) == 2 and parts[0] == "issues" and method == "PATCH":
 elif parts[:1] == ["issues"] and parts[2:] == ["dependencies", "blocked_by"]:
     out = [issue(b) for b in st.get("deps", {}).get(parts[1], [])]
 elif parts[:1] == ["issues"] and parts[2:] == ["sub_issues"]:
-    out = [{"number": n} for n in st.get("sub_issues", [])]
+    out = [dict(issue(n), parent_issue_url=f"https://api.github.com/repos/acme/app/issues/{parts[1]}")
+           for n in st.get("sub_issues", [])]
 elif parts[:1] == ["issues"] and parts[2:] == ["comments"] and method == "GET":
     out = [c for c in st["comments"] if c["issue"] == int(parts[1])]
 elif parts[:1] == ["issues"] and parts[2:] == ["comments"] and method == "POST":
@@ -569,6 +575,7 @@ class Cli(unittest.TestCase):
 class Plan(Cli):
     def test_json(self):
         self.state["sub_issues"] = [11, 15]
+        self.state["issues"]["15"] = self.issue(15, "Add the button", "## What\n\nA button.\n")
         self.state["issues"]["11"]["labels"].append("needs:desktop")
         self.save()
         (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps({"localOnly": {"label": "needs:desktop"}}))
@@ -577,8 +584,7 @@ class Plan(Cli):
         self.assertEqual(out.returncode, 0, out.stderr)
         p = json.loads(out.stdout)
         self.assertEqual(p["spec_branch"], "agent/local-spec-10-export")
-        self.assertEqual(p["invisible"], [15])
-        self.assertEqual([(s["number"], s["state"]) for s in p["slices"]], [(11, "held"), (12, "todo")])
+        self.assertEqual([(s["number"], s["state"]) for s in p["slices"]], [(11, "held"), (12, "todo"), (15, "todo")])
 
     def test_text_from_inside_a_worktree(self):
         self.git(self.wt, "push", "-q", "origin", "agent/issue-11-serializer")
@@ -620,6 +626,16 @@ class IssueCache(Cli):
         self.run_ds("plan", "10")
         self.assertFalse((self.repo / ".git" / "drive-spec" / "spec-10").exists())
         self.assertNotIn("since=", self.lists()[1])
+
+    def test_a_native_sub_issue_stays_in_the_cache(self):
+        url = "https://api.github.com/repos/acme/app/issues/10"
+        self.edit_state(lambda st: st["issues"].update(
+            {"13": dict(self.issue(13, "Add the button", "## What\n\nA button.\n"), parent_issue_url=url)}))
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("plan", "10")
+        cached = json.loads((self.repo / ".git" / "drive-spec" / "spec-10" / "issues.json").read_text())["issues"]
+        self.assertEqual(cached["13"]["parent"], 10)
+        self.assertIn("#13", self.run_ds("plan", "10").stdout)
 
     def test_an_issue_edited_away_from_the_spec_leaves_the_plan(self):
         self.run_ds("gate", "10", GATE)
