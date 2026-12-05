@@ -111,8 +111,87 @@ def read_agents(transcript):
     return out
 
 
+GH_CMD = re.compile(r'\bgh\s+(?:issue|pr)\s+\w+\s+#?(\d+)\b|\brepos/[^/\s]+/[^/\s]+/(?:issues|pulls)/(\d+)\b')
+
+
+def question_of(text):
+    """The question a reply ends on: the last sentence ending in `?` in its last paragraph that has one, or ''."""
+    for para in reversed([p for p in re.split(r'\n\s*\n', text or '') if p.strip()][-2:]):
+        hits = re.findall(r'[^.?!\n]*\?', ' '.join(para.split()))
+        if hits:
+            return hits[-1].strip()
+    return ''
+
+
+class Turns:
+    """The session's own turns, read from its transcript as it grows: one per prompt you typed, with the issue and
+    PR numbers the prompt names and its `gh` commands touch, whether it ended, and, when it ended on a question,
+    that question. Work the session does itself, with no subagent, shows through these."""
+
+    def __init__(self):
+        self.path, self.offset, self.turns, self.cur = None, 0, [], None
+
+    def read(self, path):
+        if path != self.path:
+            self.__init__()
+            self.path = path
+        try:
+            with open(path, 'rb') as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError:
+            return {}
+        end = data.rfind(b'\n') + 1  # whole lines only: the last may still be written
+        self.offset += end
+        for line in data[:end].splitlines():
+            try:
+                self.take(json.loads(line))
+            except (ValueError, AttributeError, TypeError):
+                continue
+        last = self.turns[-1] if self.turns else None
+        out = {}
+        for t in self.turns:
+            if t['refs']:
+                out[t['id']] = {**t, 'refs': sorted(t['refs'], key=t['refs'].index),
+                                'question': t['question'] if t is last and t['finished'] else ''}
+        return out
+
+    def take(self, j):
+        if j.get('isSidechain'):
+            return
+        m = j.get('message') or {}
+        at = parse_time(j.get('timestamp') or '')
+        if j.get('type') == 'user' and isinstance(m.get('content'), str) and \
+                (j.get('origin') or {}).get('kind') == 'human' and not j.get('isMeta'):
+            text = ' '.join(m['content'].split())
+            self.cur = {'id': 'turn-' + (j.get('uuid') or str(len(self.turns))), 'desc': 'you: ' + text[:120],
+                        'parent': None, 'depth': 1, 'finished': False, 'started': at or 0, 'last': at or 0,
+                        'action': None, 'refs': [int(n) for n in REF.findall(text)], 'question': '', 'main': True}
+            self.turns.append(self.cur)
+            return
+        t = self.cur
+        if not t or j.get('type') != 'assistant' or not isinstance(m.get('content'), list):
+            return
+        t['last'] = at or t['last']
+        t['finished'] = m.get('stop_reason') == 'end_turn'
+        for c in m['content']:
+            if c.get('type') == 'tool_use':
+                t['question'] = ''
+                cmd = str((c.get('input') or {}).get('command') or '')
+                for a, b in GH_CMD.findall(cmd):
+                    n = int(a or b)
+                    if n not in t['refs']:
+                        t['refs'].append(n)
+                t['action'] = ('tool', f'{c.get("name")} {" ".join(cmd.split())}'.strip())
+            elif c.get('type') == 'text' and c.get('text', '').strip():
+                t['question'] = question_of(c['text'])
+
+
 def refs_of(agent, agents):
-    """The issue and PR numbers an agent's description names, else its nearest parent's."""
+    """The issue and PR numbers an agent's description names, else its nearest parent's. A turn of the session's
+    own carries its numbers."""
+    if 'refs' in agent:
+        return agent['refs']
     seen = set()
     while agent and agent['id'] not in seen:
         seen.add(agent['id'])
@@ -177,8 +256,11 @@ def build_items(agents, gh, runs, session_id, now):
         run_live = bool(run) and run.get('state') in ACTIVE
         open_prs = [p for p in prs if p['state'] in ('open', 'draft')]
         waits_on = None
+        asks = [a['question'] for a in it['agents'] if a.get('question')]
         if run and run.get('state') == 'waiting' and run.get('question'):
             phase, ask = 'yours', 'drive-spec asks: ' + ' '.join(run['question'].split())
+        elif asks:
+            phase, ask = 'yours', 'session asks: ' + asks[-1]
         elif running or run_live:
             phase, ask = 'working', ''
         elif key == 'other':
@@ -216,6 +298,7 @@ def read_runs(common_dir):
 # Each phase: its section title, glyph and colour, in the order the sections stand.
 PHASES = {'working': ('WORKING', '●', 'success'), 'yours': ('YOUR MOVE', '▲', 'warning'), 'done': ('DONE', '✓', 'done')}
 STATE_BG = {'open': 'success', 'draft': 'inactive', 'merged': 'merged'}
+FIRST = object()  # App.selected before the first draw
 LABEL_W = 10  # the structure block's label column: `⚙ run`, `PR`, `slices`
 
 
@@ -425,10 +508,12 @@ class App:
             self.cwd = cwd_of(transcript) or self.cwd
         self.common, self.repo = '', None
         self.lock = threading.Lock()
+        self.turns = Turns()  # the session's own turns, read as its transcript grows
         self.wake_r, self.wake_w = os.pipe()
         self.items, self.gh, self.runs = [], {}, {}
         self.gh_loading = False
-        self.selected, self.scroll, self.follow_selection = None, 0, False  # selected: an item's key
+        # selected: an item's key, None while every card is collapsed, FIRST until the first draw picks the top one
+        self.selected, self.scroll, self.follow_selection = FIRST, 0, False
         self.lines, self.spans, self.head = [], {}, 0
         self.status_line, self.lost = ('', 0.0), ''
         self.run_view = None  # a drive_spec_view App while a spec's run is open
@@ -461,7 +546,7 @@ class App:
             with self.lock:
                 self.session_id, self.cwd = sid, cwd
                 self.transcript = transcript_of(sid, cwd)
-                self.common, self.repo, self.selected, self.scroll = '', None, None, 0
+                self.common, self.repo, self.selected, self.scroll = '', None, FIRST, 0
 
     def fetch_gh(self, nums):
         """Reads each due number's issue or PR, and a PR's closed issue, with gh; off the tick thread."""
@@ -510,6 +595,8 @@ class App:
         now = time.time()
         transcript = self.transcript
         agents = read_agents(transcript) if transcript and os.path.exists(transcript) else {}
+        if transcript:
+            agents.update(self.turns.read(transcript))
         if not self.common:
             self.common = dsv.common_dir_of(self.cwd)
         runs = read_runs(self.common) if self.common else {}
@@ -607,8 +694,8 @@ class App:
         if self.run_view:
             if hit and hit[0] != 'open':  # links open on cmd+click, through the terminal
                 self.run_view.act(hit)
-        elif hit and hit[0] == 'row':  # a click only selects: ⏎ opens, ⌘-click opens a link
-            self.selected = hit[1]
+        elif hit and hit[0] == 'row':  # a click selects, or collapses the selected card; ⏎ opens, ⌘-click a link
+            self.selected = None if hit[1] == self.selected else hit[1]
 
     # ── drawing
 
@@ -645,7 +732,7 @@ class App:
                 hints = text if text and now < until else RUN_HINTS
             else:
                 keys = [it['key'] for it in self.items]
-                if self.selected not in keys:
+                if self.selected is not None and self.selected not in keys:  # its item left: take the top one
                     self.selected = keys[0] if keys else None
                 anchor = self.anchor(height)
                 gh = {n: e['gh'] for n, e in self.gh.items() if e['gh']}

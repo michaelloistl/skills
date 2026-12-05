@@ -127,6 +127,41 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(self.items([agent('a', 'Spec #7')], [gh(7)], {7: recent})[7]['run'], recent)
 
 
+class TurnsTest(unittest.TestCase):
+    def write(self, path, *records):
+        with open(path, 'a') as f:
+            for r in records:
+                f.write(json.dumps(r) + '\n')
+
+    def prompt(self, text, uid):
+        return {'type': 'user', 'uuid': uid, 'timestamp': iso(NOW - 60), 'origin': {'kind': 'human'},
+                'message': {'role': 'user', 'content': text}}
+
+    def reply(self, content, stop=None):
+        return {'type': 'assistant', 'timestamp': iso(NOW - 30), 'message': {'content': content, 'stop_reason': stop}}
+
+    def test_the_sessions_own_turns_name_issues_and_the_last_one_asks(self):
+        path = os.path.join(tempfile.mkdtemp(), 's.jsonl')
+        self.write(path, self.prompt('next #575', 'u1'),
+                   self.reply([{'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'gh issue view 576 --json x'}}]),
+                   {'type': 'user', 'message': {'content': [{'type': 'tool_result'}]}},
+                   self.reply([{'type': 'text', 'text': '#575 has two decisions.\n\nShould I go with both? Say so.'}],
+                              'end_turn'),
+                   {'type': 'user', 'isSidechain': True, 'origin': {'kind': 'human'}, 'message': {'content': '#9'}})
+        turns = v.Turns()
+        t = turns.read(path)['turn-u1']
+        self.assertEqual((t['refs'], t['finished'], t['question']), ([575, 576], True, 'Should I go with both?'))
+        self.assertEqual(t['desc'], 'you: next #575')
+        self.write(path, self.prompt('commit and push', 'u2'))  # a later turn naming nothing: the question is answered
+        self.assertEqual(turns.read(path)['turn-u1']['question'], '')
+
+    def test_an_item_the_session_asks_about_is_your_move(self):
+        t = {**agent('turn-1', 'you: next #575'), 'refs': [575], 'question': 'Should I go with both?', 'main': True}
+        items = v.build_items({'turn-1': t}, {575: gh(575)}, {}, 'me', NOW)
+        self.assertEqual((items[0]['key'], items[0]['phase'], items[0]['ask']),
+                         (575, 'yours', 'session asks: Should I go with both?'))
+
+
 class RenderTest(unittest.TestCase):
     def setUp(self):
         run = {'state': 'running', 'step': 'build', 'session_id': 'me', 'updated_at': iso(NOW - 5)}
@@ -264,12 +299,13 @@ class AppTest(unittest.TestCase):
         a.items.reverse()  # a reorder keeps the selected item
         self.assertEqual(a.current()['key'], 2)
 
-    def test_a_click_only_selects(self):
+    def test_a_click_selects_and_a_click_on_the_open_card_collapses_it(self):
         a = self.app()
         a.lines, a.head = [[v.Seg('x', hit=('row', 2))]], 0
         a.on_mouse(0, 0, 0)
-        a.on_mouse(0, 0, 0)
         self.assertEqual((a.selected, a.opened), (2, []))
+        a.on_mouse(0, 0, 0)
+        self.assertEqual((a.selected, a.opened), (None, []))
 
     def test_esc_leaves_the_run_view(self):
         a = self.app()
