@@ -250,6 +250,24 @@ class RenderTest(unittest.TestCase):
         self.assertIn('· PR #8  draft   conflict  ─', text)
         self.assertRegex(text, r'PR        #8 title 8 +draft   conflict   │')
 
+    def test_the_header_shows_the_plans_session_and_week_limits(self):
+        usage = {'rate_limits': {'five_hour': {'used_percentage': 3.4, 'resets_at': NOW + 3600},
+                                 'seven_day': {'used_percentage': 85, 'resets_at': NOW + 86400}}, 'at': NOW - 5}
+        lines, _, head = v.render(self.items, 100, NOW, None, 'h', usage=usage)
+        row = plain(lines[1])
+        self.assertIn('session ', row)
+        self.assertIn(' 3% resets ', row)
+        self.assertIn('week ', row)
+        self.assertIn(' 85% resets ', row)
+        self.assertNotIn('as of', row)
+        self.assertEqual(head, 3)
+        stale = {**usage, 'at': NOW - 3600}
+        stale['rate_limits'] = {**usage['rate_limits'], 'five_hour': {'used_percentage': 90, 'resets_at': NOW - 60}}
+        row = plain(v.render(self.items, 100, NOW, None, 'h', usage=stale)[0][1])
+        self.assertIn(' 0% resets ', row)  # its window has reset since
+        self.assertIn('as of 1h00m ago', row)
+        self.assertEqual(v.render(self.items, 100, NOW, None, 'h')[2], 2)  # no usage: no line
+
     def test_an_unread_item_says_so_in_place_of_its_kind_and_state(self):
         c = self.card(30)
         self.assertIn('╭─ ✓ #30 ', c)
@@ -325,6 +343,25 @@ class AppTest(unittest.TestCase):
         self.assertIsNone(a.anchor(20))  # at the top: a card moving to DONE leaves the top in view
         a.scroll = 6
         self.assertEqual(a.anchor(20), (2, 1))
+
+    def test_the_open_card_closes_when_its_item_moves_to_done(self):
+        a = self.app()
+        a.items[0]['phase'] = 'working'
+        a.collapse_done()
+        self.assertEqual(a.selected, 1)
+        a.items[0]['phase'] = 'done'
+        a.collapse_done()
+        self.assertIsNone(a.selected)
+        a.selected = 1  # opening a done card again keeps it open
+        a.collapse_done()
+        a.collapse_done()
+        self.assertEqual(a.selected, 1)
+        a.items[1]['phase'] = 'working'
+        a.selected = 2
+        a.collapse_done()
+        a.selected = 1  # from a working card to a done one: it opens
+        a.collapse_done()
+        self.assertEqual(a.selected, 1)
 
     def test_esc_leaves_the_run_view(self):
         a = self.app()

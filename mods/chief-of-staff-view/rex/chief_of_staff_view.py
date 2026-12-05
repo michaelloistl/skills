@@ -473,7 +473,42 @@ def item_card(it, width, now, selected, reading, repo=None, gh=None):
     return card(inner, width, border, title, right, 'double' if selected else 'round', pad=False)
 
 
-def render(items, width, now, selected, header, reading=False, repo=None, gh=None):
+USAGE_FILE = os.path.expanduser('~/.claude/rate-limits.json')
+
+
+def read_usage(path=USAGE_FILE):
+    """Plan usage as the Claude Code status line last saw it: `{rate_limits: {five_hour, seven_day}, at}`, else None."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def usage_line(usage, width, now):
+    """The plan's limits: the current 5-hour session and this week, each a bar, the share used and when it resets."""
+    limits = (usage or {}).get('rate_limits') or {}
+    segs = [Seg(' ')]
+    for name, key, fmt in (('session', 'five_hour', '%H:%M'), ('week', 'seven_day', '%a %H:%M')):
+        lim = limits.get(key)
+        if not lim:
+            continue
+        resets = lim.get('resets_at') or 0
+        pct = 0 if resets and resets < now else round(lim.get('used_percentage') or 0)
+        color = 'success' if pct < 50 else 'warning' if pct < 80 else 'error'
+        segs += [Seg(f'{name} ', fg='subtle', bold=True), Seg(bar(pct, 100, 10), fg=color),
+                 Seg(f' {pct}%', fg=color, bold=True),
+                 Seg(f' resets {time.strftime(fmt, time.localtime(resets))}' if resets else '', fg='subtle'),
+                 Seg('   ')]
+    if len(segs) == 1:
+        return None
+    at = (usage or {}).get('at') or now
+    if now - at > 15 * 60:  # the status line hasn't drawn in a while: say how old the numbers are
+        segs.append(Seg(f'as of {ago(now - at)} ago', dim=True))
+    return fit(segs, width)
+
+
+def render(items, width, now, selected, header, reading=False, repo=None, gh=None, usage=None):
     """The list view: a header, then one section per phase (WORKING, YOUR MOVE, DONE), each a stack of item cards.
     `selected` is an item's key. Returns (lines, spans, head): each item's first and last line by key, and how many
     lines stay put above the scroll."""
@@ -481,8 +516,11 @@ def render(items, width, now, selected, header, reading=False, repo=None, gh=Non
     counts = {p: sum(i['phase'] == p for i in items) for p in PHASES}
     lines = [fit([Seg(' ✱ ', fg='claude', bold=True), Seg('chief of staff', fg='claude', bold=True),
                   Seg(f'  {header}', dim=True, flex=True), Seg('', fill=True)] +
-                 [Seg(f'{g} {counts[p]}  ', fg=c, bold=True) for p, (_, g, c) in PHASES.items()], width),
-             blank(width)]
+                 [Seg(f'{g} {counts[p]}  ', fg=c, bold=True) for p, (_, g, c) in PHASES.items()], width)]
+    limits = usage_line(usage, width, now)
+    if limits:
+        lines.append(limits)
+    lines.append(blank(width))
     head = len(lines)
     spans = {}
     for phase, (name, glyph, color) in PHASES.items():
@@ -529,6 +567,7 @@ class App:
         self.gh_loading = False
         # selected: an item's key, None while every card is collapsed, FIRST until the first draw picks the top one
         self.selected, self.scroll, self.follow_selection = FIRST, 0, False
+        self.selected_phase = None  # the open card's (key, phase) at the last draw
         self.lines, self.spans, self.head = [], {}, 0
         self.status_line, self.lost = ('', 0.0), ''
         self.run_view = None  # a drive_spec_view App while a spec's run is open
@@ -720,6 +759,14 @@ class App:
         where = os.path.basename(self.cwd)
         return f'{where} · session {self.session_id[:8]}' if self.session_id else f'{where} · no session'
 
+    def collapse_done(self):
+        """Close the open card once its item moves to DONE: its work is over."""
+        it = self.current()
+        was = self.selected_phase
+        if it and it['phase'] == 'done' and was and was[0] == it['key'] and was[1] != 'done':
+            self.selected = None
+        self.selected_phase = (it['key'], it['phase']) if it and self.selected is not None else None
+
     def anchor(self, height):
         """The card at the top of the scrolled view, and how far into it the view starts: a redraw puts it back there,
         so a card growing or moving above it leaves the view still. At the top the view stays at the top."""
@@ -749,10 +796,11 @@ class App:
                 keys = [it['key'] for it in self.items]
                 if self.selected is not None and self.selected not in keys:  # its item left: take the top one
                     self.selected = keys[0] if keys else None
+                self.collapse_done()
                 anchor = self.anchor(height)
                 gh = {n: e['gh'] for n, e in self.gh.items() if e['gh']}
                 self.lines, self.spans, self.head = render(self.items, cols, now, self.selected, self.header(),
-                                                           self.gh_loading, self.repo, gh)
+                                                           self.gh_loading, self.repo, gh, read_usage())
                 if anchor and anchor[0] in self.spans:  # hold the card at the top of the view where it was
                     self.scroll = self.spans[anchor[0]][0] - self.head + anchor[1]
                 hints = LIST_HINTS

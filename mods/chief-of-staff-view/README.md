@@ -13,7 +13,7 @@ It imports `../../drive-spec-view/rex/drive_spec_view.py` for drawing and opens 
   - `●` working: an agent or its drive-spec run is running. An agent whose log ends on an interrupt, or silent for an hour, has stopped, though its meta never says it finished.
   - `▲` your move: its drive-spec run asks a question, the session's latest turn ended on a question about it, a PR is open or draft, or the issue is open and nothing works on it.
   - `✓` done: everything else.
-- **Layout:** a header with the folder, the session and how many items are in each phase, then one section per phase, `WORKING`, `YOUR MOVE` and `DONE`. Within a section, cards stand newest first by when the session took the item up, so activity leaves them in place. Each item is a card in its phase's colour (grey once done):
+- **Layout:** a header with the folder, the session and how many items are in each phase, and below it the plan's limits: the current 5-hour session and this week, each with a bar, the share used and when it resets (green under 50%, yellow under 80%, then red); then one section per phase, `WORKING`, `YOUR MOVE` and `DONE`. Within a section, cards stand newest first by when the session took the item up, so activity leaves them in place. Each item is a card in its phase's colour (grey once done):
   - **Border:** the same shape on every card: the glyph, the issue (kind `ISSUE`, or `SPEC` for one with sub-issues or a drive-spec run, its number and state chip), then `· PR #n` with the PR's state chip: the PR it waits on, else its latest. A PR with no issue reads `no issue · PR #n`, and work naming no number reads `OTHER`. The time since its last activity is on the right. An item not read from GitHub yet shows `reading…`, or `not read` after a failed read, in place of its kind and state.
   - **Body:** the title; a yellow `→` line saying what waits on you; each running agent with how long it has run, its last tool call, and `quiet` once silent for 5 minutes.
   - **Branches**, on one grid: a label column, then a number or step, a title, and a state chip at the right edge. `run` with the drive-spec run's step and state, each `PR` with its state, and a spec's `slices` as a closed/total bar.
@@ -23,8 +23,18 @@ It imports `../../drive-spec-view/rex/drive_spec_view.py` for drawing and opens 
 - **A spec's run:** a status file in `$GIT_COMMON_DIR/drive-spec/status/` for the item's number. It's left out when another session wrote it more than an hour before this session's first agent for the item started.
 - **Run view:** `⏎` on an item with a run opens drive-spec-view's run view in this pane, with its keys (`←→` switch run, `⏎` open PR, `l` log, `g` go to run, ⌘-click a `#`). `esc` goes back.
 - **Refresh:** subagents and status files every 2 seconds. Each issue and PR comes from `gh api repos/<repo>/issues/<n>`, sub-issues from `…/sub_issues`, an open PR's merge conflicts from `…/pulls/<n>`, six reads at a time, every 60 seconds; merged or closed ones with every slice closed are read once. After a failed read the next waits 2 minutes.
-- **Keys:** `↑↓`/`jk` select, `⏎` open the run, else the issue or PR on GitHub, `o` open on GitHub, `r` read every issue and PR again, `q` close. A click selects an item, opening its card; a click on the open card collapses it. A click opens nothing on GitHub. The wheel scrolls. The selection follows its item; the view scrolls to it only after a key moves it. Scrolled down, a redraw keeps the card at the top of the view in place, so a card growing or moving above it leaves the view still; at the top, the view stays at the top.
+- **Keys:** `↑↓`/`jk` select, `⏎` open the run, else the issue or PR on GitHub, `o` open on GitHub, `r` read every issue and PR again, `q` close. A click selects an item, opening its card; a click on the open card collapses it, and so does its item moving to DONE. A click opens nothing on GitHub. The wheel scrolls. The selection follows its item; the view scrolls to it only after a key moves it. Scrolled down, a redraw keeps the card at the top of the view in place, so a card growing or moving above it leaves the view still; at the top, the view stays at the top.
 - It reads only the machine it runs on: in a session on a remote host, it shows that host's sessions.
+
+The limits come from `~/.claude/rate-limits.json`, which the Claude Code status line writes from the `rate_limits` it's given; with no file there is no limits line. In the status line command, after it reads its input into `$input`:
+
+```sh
+printf '%s' "$input" | jq -ce 'select(.rate_limits) | {rate_limits, at: now}' \
+  > "$HOME/.claude/rate-limits.json.tmp" 2>/dev/null \
+  && mv "$HOME/.claude/rate-limits.json.tmp" "$HOME/.claude/rate-limits.json"
+```
+
+The numbers are as fresh as the last status line drawn in any session; older than 15 minutes, the line says how old.
 
 Add the action on each machine whose Rex server should have it, and run the reload there:
 
