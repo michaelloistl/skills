@@ -7,7 +7,7 @@ It imports `../../drive-spec-view/rex/drive_spec_view.py` for drawing and opens 
 ## Rex pane
 
 - `alt+cmd+i`, or Toggle Chief of Staff Issues in the command palette, opens the view to the right of the focused pane, or closes it. The action is `chief_of_staff_view` in `rex/chief_of_staff_view.lua`.
-- **Which session:** it follows the pane it opened beside. Every 5 seconds it reads that pane's foreground process through the Rex API and finds its Claude session in `~/.claude/sessions/<pid>.json`. When the pane's session changes, it follows the new one. `--transcript <file.jsonl>` shows one session's transcript in place of following a pane.
+- **Which session:** it follows the pane it opened beside. Every 5 seconds it reads that pane's foreground process through the Rex API and finds its Claude session in `<config>/sessions/<pid>.json`, looking in every config folder: `~/.claude`, `$CLAUDE_CONFIG_DIR`, and each `~/.claude-*`, one per account. The session's transcript and the limits line come from the folder it was found in. When the pane's session changes, it follows the new one. `--transcript <file.jsonl>` shows one session's transcript in place of following a pane.
 - **Items:** every subagent in the session's `subagents/` folder joins the item for the first issue or PR number its description names (`#n`, `PR n`, `spec n`, `issue n`), else its nearest parent's. A PR whose body closes an issue (`Closes #n`, `Fixes #n`, `Resolves #n`) joins that issue. Agents naming no number join one `OTHER` item. The session's own turns join too, for work it does without a subagent: each prompt you typed names the numbers in it and in its `gh issue`/`gh pr` commands, and shows as a `you: …` agent.
 - **Phase**, the glyph and colour of each item's card:
   - `●` working: an agent or its drive-spec run is running. An agent whose log ends on an interrupt, or silent for an hour, has stopped, though its meta never says it finished.
@@ -26,15 +26,13 @@ It imports `../../drive-spec-view/rex/drive_spec_view.py` for drawing and opens 
 - **Keys:** `↑↓`/`jk` select, `⏎` open the run, else the issue or PR on GitHub, `o` open on GitHub, `r` read every issue and PR again, `q` close. A click selects an item, opening its card; a click on the open card collapses it, and so does its item moving to DONE. A click opens nothing on GitHub. The wheel scrolls. The selection follows its item; the view scrolls to it only after a key moves it. Scrolled down, a redraw keeps the card at the top of the view in place, so a card growing or moving above it leaves the view still; at the top, the view stays at the top.
 - It reads only the machine it runs on: in a session on a remote host, it shows that host's sessions.
 
-The limits come from `~/.claude/rate-limits.json`, which the Claude Code status line writes from the `rate_limits` it's given; with no file there is no limits line. In the status line command, after it reads its input into `$input`:
+The limits come from `<config>/rate-limits.json`, which `statusline/save-rate-limits.sh` writes from the `rate_limits` Claude Code gives the status line; with no file there is no limits line. Pipe the status line's input to it, in the status line command after it reads its input into `$input`:
 
 ```sh
-printf '%s' "$input" | jq -ce 'select(.rate_limits) | {rate_limits, at: now}' \
-  > "$HOME/.claude/rate-limits.json.tmp" 2>/dev/null \
-  && mv "$HOME/.claude/rate-limits.json.tmp" "$HOME/.claude/rate-limits.json"
+printf '%s' "$input" | bash "$HOME/Development/skills/mods/chief-of-staff-view/statusline/save-rate-limits.sh"
 ```
 
-The numbers are as fresh as the last status line drawn in any session; older than 15 minutes, the line says how old.
+It writes into the session's own config folder, found from its transcript path, so a status line shared between `CLAUDE_CONFIG_DIR`s keeps each account's limits apart; the view shows the limits of the followed session's account. The numbers are as fresh as the last status line drawn in any of that folder's sessions; older than 15 minutes, the line says how old.
 
 Add the action on each machine whose Rex server should have it, and run the reload there:
 

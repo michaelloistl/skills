@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 import os
 import tempfile
 import time
@@ -34,13 +36,20 @@ def gh(n, kind='issue', state='open', closes=(), subs=(), title=None):
 
 class SessionTest(unittest.TestCase):
     def test_a_pids_session_file_names_the_session_and_its_folder(self):
-        d = tempfile.mkdtemp()
-        with open(os.path.join(d, '42.json'), 'w') as f:
+        main, other = tempfile.mkdtemp(), tempfile.mkdtemp()  # two config folders, one per account
+        os.makedirs(os.path.join(main, 'sessions'))
+        os.makedirs(os.path.join(other, 'sessions'))
+        with open(os.path.join(other, 'sessions', '42.json'), 'w') as f:
             json.dump({'pid': 42, 'sessionId': 'abc', 'cwd': '/Users/me/Dev/app.x'}, f)
-        self.assertEqual(v.session_of_pid(42, d), ('abc', '/Users/me/Dev/app.x'))
-        self.assertIsNone(v.session_of_pid(43, d))
-        self.assertEqual(v.transcript_of('abc', '/Users/me/Dev/app.x'),
-                         os.path.join(v.PROJECTS, '-Users-me-Dev-app-x', 'abc.jsonl'))
+        self.assertEqual(v.session_of_pid(42, [main, other]), ('abc', '/Users/me/Dev/app.x', other))
+        self.assertIsNone(v.session_of_pid(43, [main, other]))
+        t = v.transcript_of('abc', '/Users/me/Dev/app.x', other)
+        self.assertEqual(t, os.path.join(other, 'projects', '-Users-me-Dev-app-x', 'abc.jsonl'))
+        self.assertEqual(v.config_of(t), other)
+        with open(os.path.join(other, 'rate-limits.json'), 'w') as f:
+            json.dump({'rate_limits': {}, 'at': 1}, f)
+        self.assertEqual(v.read_usage(other)['at'], 1)
+        self.assertIsNone(v.read_usage(main))
 
     def test_subagents_come_from_their_meta_and_transcript(self):
         d = tempfile.mkdtemp()
@@ -133,6 +142,32 @@ class GroupTest(unittest.TestCase):
         self.assertIsNone(self.items([agent('a', 'Spec #7')], [gh(7)], {7: old})[7]['run'])
         recent = {**old, 'updated_at': iso(NOW - 60)}
         self.assertEqual(self.items([agent('a', 'Spec #7')], [gh(7)], {7: recent})[7]['run'], recent)
+
+
+@unittest.skipUnless(shutil.which('jq'), 'needs jq')
+class SaveRateLimitsTest(unittest.TestCase):
+    SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'statusline', 'save-rate-limits.sh')
+
+    def save(self, payload, home):
+        subprocess.run(['bash', self.SCRIPT], input=json.dumps(payload), text=True, check=True,
+                       env={**os.environ, 'HOME': home, 'CLAUDE_CONFIG_DIR': ''})
+
+    def test_limits_land_in_the_sessions_own_config_folder(self):
+        home = tempfile.mkdtemp()
+        other = os.path.join(home, '.claude-on')
+        os.makedirs(os.path.join(home, '.claude'))
+        os.makedirs(other)
+        limits = {'five_hour': {'used_percentage': 3, 'resets_at': 1}}
+        self.save({'rate_limits': limits, 'transcript_path': f'{other}/projects/-x/s.jsonl'}, home)
+        with open(os.path.join(other, 'rate-limits.json')) as f:
+            self.assertEqual(json.load(f)['rate_limits'], limits)
+        self.assertFalse(os.path.exists(os.path.join(home, '.claude', 'rate-limits.json')))
+        self.save({'rate_limits': limits}, home)  # no transcript: ~/.claude
+        self.assertTrue(os.path.exists(os.path.join(home, '.claude', 'rate-limits.json')))
+        self.save({'model': {}, 'transcript_path': f'{other}/projects/-x/s.jsonl'}, home)  # no limits: file kept
+        with open(os.path.join(other, 'rate-limits.json')) as f:
+            self.assertEqual(json.load(f)['rate_limits'], limits)
+        self.assertEqual(os.listdir(other), ['rate-limits.json'])
 
 
 class TurnsTest(unittest.TestCase):

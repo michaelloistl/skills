@@ -36,8 +36,7 @@ GH_RETRY_S = 2 * 60
 QUIET_S = 5 * 60
 STALE_S = 60 * 60  # an agent silent this long has stopped, whatever its meta says
 GH_WORKERS = 6
-PROJECTS = os.path.expanduser('~/.claude/projects')
-SESSIONS = os.path.expanduser('~/.claude/sessions')
+CLAUDE = os.path.expanduser('~/.claude')  # the default config folder; others are CLAUDE_CONFIG_DIRs like ~/.claude-on
 
 REF = re.compile(r'(?:#|\bPR\s*#?|\bspec\s*#?|\bissue\s*#?)(\d+)\b', re.I)
 CLOSES = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)', re.I)
@@ -46,19 +45,39 @@ ACTIVE = ('running', 'waiting')
 # ── data ────────────────────────────────────────────────────────────────────
 
 
-def transcript_of(session_id, cwd):
-    """A session's transcript: `~/.claude/projects/<cwd, / and . as ->/<id>.jsonl`."""
-    return os.path.join(PROJECTS, re.sub(r'[/.]', '-', cwd), f'{session_id}.jsonl')
+def config_dirs():
+    """Every Claude config folder on this machine: `~/.claude`, `$CLAUDE_CONFIG_DIR`, and each `~/.claude-*` with
+    sessions, one per account."""
+    dirs = [CLAUDE, os.environ.get('CLAUDE_CONFIG_DIR') or ''] + sorted(glob.glob(CLAUDE + '-*'))
+    out = []
+    for d in dirs:
+        if d and os.path.isdir(os.path.join(d, 'sessions')) and d not in out:
+            out.append(d)
+    return out
 
 
-def session_of_pid(pid, sessions_dir=SESSIONS):
-    """The Claude session a process runs, as (session id, cwd), from Claude Code's `sessions/<pid>.json`."""
-    try:
-        with open(os.path.join(sessions_dir, f'{pid}.json')) as f:
-            j = json.load(f)
-    except (OSError, ValueError):
-        return None
-    return (j['sessionId'], j['cwd']) if j.get('sessionId') and j.get('cwd') else None
+def config_of(transcript):
+    """The config folder a transcript sits in: the part before `/projects/`."""
+    return transcript.split('/projects/')[0] if transcript and '/projects/' in transcript else CLAUDE
+
+
+def transcript_of(session_id, cwd, config=CLAUDE):
+    """A session's transcript: `<config>/projects/<cwd, / and . as ->/<id>.jsonl`."""
+    return os.path.join(config, 'projects', re.sub(r'[/.]', '-', cwd), f'{session_id}.jsonl')
+
+
+def session_of_pid(pid, configs=None):
+    """The Claude session a process runs, as (session id, cwd, config folder), from Claude Code's
+    `<config>/sessions/<pid>.json` in whichever config folder, so account, the process uses."""
+    for config in configs if configs is not None else config_dirs():
+        try:
+            with open(os.path.join(config, 'sessions', f'{pid}.json')) as f:
+                j = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if j.get('sessionId') and j.get('cwd'):
+            return j['sessionId'], j['cwd'], config
+    return None
 
 
 def cwd_of(transcript):
@@ -473,13 +492,11 @@ def item_card(it, width, now, selected, reading, repo=None, gh=None):
     return card(inner, width, border, title, right, 'double' if selected else 'round', pad=False)
 
 
-USAGE_FILE = os.path.expanduser('~/.claude/rate-limits.json')
-
-
-def read_usage(path=USAGE_FILE):
-    """Plan usage as the Claude Code status line last saw it: `{rate_limits: {five_hour, seven_day}, at}`, else None."""
+def read_usage(config=CLAUDE):
+    """An account's plan usage as its Claude Code status line last saw it, from `<config>/rate-limits.json`:
+    `{rate_limits: {five_hour, seven_day}, at}`, else None."""
     try:
-        with open(path) as f:
+        with open(os.path.join(config, 'rate-limits.json')) as f:
             return json.load(f)
     except (OSError, ValueError):
         return None
@@ -594,12 +611,12 @@ class App:
         if not found:
             self.lost = 'no Claude session in the followed pane'
             return
-        sid, cwd = found
+        sid, cwd, config = found
         self.lost = ''
         if sid != self.session_id:
             with self.lock:
                 self.session_id, self.cwd = sid, cwd
-                self.transcript = transcript_of(sid, cwd)
+                self.transcript = transcript_of(sid, cwd, config)
                 self.common, self.repo, self.selected, self.scroll = '', None, FIRST, 0
 
     def fetch_gh(self, nums):
@@ -800,7 +817,8 @@ class App:
                 anchor = self.anchor(height)
                 gh = {n: e['gh'] for n, e in self.gh.items() if e['gh']}
                 self.lines, self.spans, self.head = render(self.items, cols, now, self.selected, self.header(),
-                                                           self.gh_loading, self.repo, gh, read_usage())
+                                                           self.gh_loading, self.repo, gh,
+                                                           read_usage(config_of(self.transcript)))
                 if anchor and anchor[0] in self.spans:  # hold the card at the top of the view where it was
                     self.scroll = self.spans[anchor[0]][0] - self.head + anchor[1]
                 hints = LIST_HINTS
