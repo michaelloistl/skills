@@ -9,7 +9,7 @@ scripts/verify.sh   # every test suite; drive-spec's verify gate
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s <dir>   # one suite, e.g. skills/engineering/drive-spec
 ```
 
-No lint step. The drive-spec suite takes about four minutes: while working, run single tests (`python3 -m unittest test_drive_spec.<Class>.<test>` from its directory).
+No lint step. The drive-spec suite takes about eight minutes: while iterating, run `FAST=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_drive_spec` from its directory (under a minute: plan, slices, blockers, issue cache, state changes) or single tests (`test_drive_spec.<Class>.<test>`); run the full suite before a commit.
 
 ## Conventions
 

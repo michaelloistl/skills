@@ -230,7 +230,7 @@ class OutsideBlockers(unittest.TestCase):
 
 
 FAKE_GH = r"""
-import json, os, subprocess, sys, tempfile, urllib.parse
+import json, os, subprocess, sys, urllib.parse
 from datetime import datetime, timezone
 
 STATE = os.path.join(os.environ["FIX"], "gh.json")
@@ -354,6 +354,7 @@ elif parts[:1] == ["pulls"] and parts[2:] == ["merge"] and method == "PUT":
     p = next(p for p in st["pulls"] if p["number"] == int(parts[1]))
     if fields.get("sha") != sha(p["head"]):
         die("HTTP 409 head moved")
+    import tempfile
     work = tempfile.mkdtemp(dir=os.environ["FIX"])
     for cmd in (["clone", "-q", origin, work], ["-C", work, "checkout", "-q", p["base"]],
                 ["-C", work, "merge", "-q", "--no-ff", "-m", f"Merge pull request #{p['number']} from acme/{p['head']}",
@@ -492,7 +493,7 @@ class Cli(unittest.TestCase):
                         os.killpg(os.getpgid(pid), sig)
                 except ProcessLookupError:
                     pass
-            if sig == signal.SIGTERM:
+            if sig == signal.SIGTERM and left:
                 time.sleep(0.2)
         for pid in left:
             assert_gone(self, pid)
@@ -3685,6 +3686,17 @@ class Questions(DispatcherCase):
         self.run_ds("start", "10", "11")
         self.assertIn("explore only past what they cover. Match the repo's",
                       (self.repo / ".git" / "drive-spec" / "spec-10" / "brief-11.md").read_text())
+
+
+FAST = (Parsing, Refusals, Order, States, OutsideBlockers, Pick, Mode, Brief, Report, Guarded, PaneRecord,
+        Plan, IssueCache, Frontier, Outside, Defer, Land)
+
+
+def load_tests(loader, tests, pattern):
+    """`FAST=1` runs only the classes in `FAST`: plan, slices, blockers, the issue cache and state changes."""
+    if not os.environ.get("FAST"):
+        return tests
+    return unittest.TestSuite(loader.loadTestsFromTestCase(c) for c in FAST)
 
 
 if __name__ == "__main__":
