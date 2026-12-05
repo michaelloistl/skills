@@ -59,6 +59,14 @@ class SessionTest(unittest.TestCase):
         self.assertEqual((a['desc'], a['parent'], a['depth'], a['finished'], a['started']),
                          ('Fix #576', 'a0', 2, False, NOW - 100))
         self.assertEqual(a['action'], ('tool', 'Bash Run the tests'))
+        with open(base + '.jsonl', 'a') as f:  # interrupted: it stops, though its meta never says it finished
+            f.write(json.dumps({'type': 'user', 'message': {'content': [
+                {'type': 'text', 'text': '[Request interrupted by user]'}]}}) + '\n')
+        self.assertTrue(v.read_agents(t)['a1']['finished'])
+        with open(base + '.jsonl', 'w') as f:
+            f.write(json.dumps({'type': 'user', 'timestamp': iso(NOW - 100)}) + '\n')
+        os.utime(base + '.jsonl', (time.time() - v.STALE_S - 1,) * 2)  # silent an hour: stopped
+        self.assertTrue(v.read_agents(t)['a1']['finished'])
 
 
 class GroupTest(unittest.TestCase):
@@ -154,6 +162,10 @@ class TurnsTest(unittest.TestCase):
         self.assertEqual(t['desc'], 'you: next #575')
         self.write(path, self.prompt('commit and push', 'u2'))  # a later turn naming nothing: the question is answered
         self.assertEqual(turns.read(path)['turn-u1']['question'], '')
+        self.write(path, self.prompt('look at #7', 'u3'),
+                   self.reply([{'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'ls'}}]),
+                   {'type': 'user', 'message': {'content': [{'type': 'text', 'text': '[Request interrupted by user]'}]}})
+        self.assertTrue(turns.read(path)['turn-u3']['finished'])
 
     def test_an_item_the_session_asks_about_is_your_move(self):
         t = {**agent('turn-1', 'you: next #575'), 'refs': [575], 'question': 'Should I go with both?', 'main': True}

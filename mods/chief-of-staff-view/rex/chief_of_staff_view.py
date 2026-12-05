@@ -34,6 +34,7 @@ FOLLOW_S = 5
 GH_S = 60
 GH_RETRY_S = 2 * 60
 QUIET_S = 5 * 60
+STALE_S = 60 * 60  # an agent silent this long has stopped, whatever its meta says
 GH_WORKERS = 6
 PROJECTS = os.path.expanduser('~/.claude/projects')
 SESSIONS = os.path.expanduser('~/.claude/sessions')
@@ -89,6 +90,14 @@ def first_time(path):
     return os.path.getmtime(path)
 
 
+def interrupted(lines):
+    """Whether an agent's log ends on an interrupt: such an agent stops without its meta saying it finished."""
+    for line in reversed(lines[-5:]):
+        if '[Request interrupted by user' in line:
+            return True
+    return False
+
+
 def read_agents(transcript):
     """{agent id: agent} for each subagent in the session's `subagents/` folder: its description, parent, depth,
     whether it finished, when it started and last wrote, and its last action."""
@@ -101,12 +110,14 @@ def read_agents(transcript):
             with open(meta) as f:
                 m = json.load(f)
             last = os.path.getmtime(log)
-            action = dsv.last_action(dsv.tail_lines(log, 60_000))
+            tail = dsv.tail_lines(log, 60_000)
+            action = dsv.last_action(tail)
             started = first_time(log)
         except (OSError, ValueError):
             continue
         out[aid] = {'id': aid, 'desc': m.get('description') or '?', 'parent': m.get('parentAgentId'),
-                    'depth': m.get('spawnDepth') or 1, 'finished': bool(m.get('finished')),
+                    'depth': m.get('spawnDepth') or 1,
+                    'finished': bool(m.get('finished')) or interrupted(tail) or time.time() - last > STALE_S,
                     'started': started, 'last': last, 'action': action}
     return out
 
@@ -153,6 +164,7 @@ class Turns:
         for t in self.turns:
             if t['refs']:
                 out[t['id']] = {**t, 'refs': sorted(t['refs'], key=t['refs'].index),
+                                'finished': t['finished'] or time.time() - t['last'] > STALE_S,
                                 'question': t['question'] if t is last and t['finished'] else ''}
         return out
 
@@ -170,6 +182,9 @@ class Turns:
             self.turns.append(self.cur)
             return
         t = self.cur
+        if t and j.get('type') == 'user' and '[Request interrupted by user' in json.dumps(m.get('content')):
+            t['finished'] = True  # interrupted: the turn ends with no end_turn
+            return
         if not t or j.get('type') != 'assistant' or not isinstance(m.get('content'), list):
             return
         t['last'] = at or t['last']
