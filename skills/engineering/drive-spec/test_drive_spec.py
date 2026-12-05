@@ -3401,6 +3401,35 @@ class Boundaries(DispatcherCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertTrue((self.notes() / "review" / "round-2.brief.md").exists())
 
+    def test_an_answered_round_s_fixer_brief_opens_with_the_answer(self):
+        (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps({"verify": GATE, "reviewRounds": 1}))
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.run_ds("verify", "10", str(self.spec_wt))
+        self.run_ds("review", "10")
+        self.round_(1, self.RULE)
+        self.run_ds("review", "10")
+        self.run_ds("ask", "10", "Round 1 still raises the CSV export; go on?")
+        self.run_ds("answered", "10", "Go on, but export only the totals:\nno per-row CSV.")
+        self.assertEqual(self.run_ds("review", "10").returncode, 0)
+        fix = (self.notes() / "review" / "round-1.fix.md").read_text()
+        self.assertTrue(fix.startswith("## Operator decision — overrides the findings below\n\n"
+                                       "> Round 1 still raises the CSV export; go on?\n\n"
+                                       "Go on, but export only the totals:\nno per-row CSV.\n"), fix)
+        self.assertIn("You are fixing the findings", fix)
+        self.run_ds("review", "10")
+        self.assertEqual(fix, (self.notes() / "review" / "round-1.fix.md").read_text())
+
+    def test_an_unanswered_round_s_fixer_brief_opens_with_the_findings_brief(self):
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.run_ds("verify", "10", str(self.spec_wt))
+        self.run_ds("review", "10")
+        self.round_(1, self.RULE)
+        self.assertEqual(self.run_ds("review", "10").returncode, 0)
+        fix = (self.notes() / "review" / "round-1.fix.md").read_text()
+        self.assertTrue(fix.startswith("You are fixing the findings"), fix)
+
     def test_a_round_is_held_to_base_as_its_brief_found_it(self):
         self.run_ds("gate", "10", GATE)
         self.close_all()
@@ -3648,6 +3677,24 @@ class Questions(DispatcherCase):
         self.run_ds("start", "10", "11")
         self.assertIn(f"`{decisions}` holds each answer, and it overrides the issue where they differ. Match",
                       (decisions.parent / "brief-11.md").read_text())
+
+    def test_an_answer_for_a_slice_opens_its_implementer_brief(self):
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("ask", "10", "Does #11 export totals or rows?", "--ref", "#11")
+        self.run_ds("answered", "10", "Totals only.")
+        self.run_ds("start", "10", "11")
+        brief = (self.repo / ".git" / "drive-spec" / "spec-10" / "brief-11.md").read_text()
+        self.assertTrue(brief.startswith("## Operator decision — overrides the issue and the notes below\n\n"
+                                         "> Does #11 export totals or rows?\n\nTotals only.\n"), brief)
+        self.assertIn("You are implementing one tracer-bullet", brief)
+
+    def test_an_answer_for_no_slice_leaves_the_implementer_brief_as_it_was(self):
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("ask", "10", "Public or sign-in?")
+        self.run_ds("answered", "10", "public")
+        self.run_ds("start", "10", "11")
+        brief = (self.repo / ".git" / "drive-spec" / "spec-10" / "brief-11.md").read_text()
+        self.assertTrue(brief.startswith("You are implementing one tracer-bullet"), brief)
 
     def test_ask_prints_the_question_for_the_operator(self):
         self.run_ds("gate", "10", GATE)

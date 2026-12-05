@@ -1629,17 +1629,46 @@ def proof_of(run, labels):
     return (f"Run proof (per `{doc}`)", doc) if doc else None
 
 
+def recorded_answers(run, round_=None, slice_=None):
+    """The operator's answers `answered` recorded for review round `round_`, or under a `--ref` naming `#slice_`."""
+    try:
+        lines = (run.notes / "answers.jsonl").read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for x in (json.loads(line) for line in lines if line.strip()):
+        refs = {r.strip() for r in (x.get("ref") or "").split(",")}
+        if round_ is not None and x.get("round") == round_ or slice_ is not None and f"#{slice_}" in refs:
+            out.append(x)
+    return out
+
+
+DECISION_END = "<!-- end of operator decision -->"
+
+
+def with_decisions(text, answers, overrides):
+    """`text` led by each answer verbatim under one heading, any lead an earlier call put there replaced."""
+    if text.startswith("## Operator decision") and DECISION_END in text:
+        text = text.split(DECISION_END, 1)[1].lstrip("\n")
+    if not answers:
+        return text
+    quoted = "\n\n".join("> " + "\n> ".join(x["question"].splitlines()) + "\n\n" + x["answer"].strip()
+                           for x in answers)
+    return (f"## Operator decision — overrides {overrides}\n\n{quoted}\n\n{DECISION_END}\n\n{text}")
+
+
 def brief(run, m, wt, base, continuing, local_only, key="", proof_doc=None):
     local = run.config.get("localOnly") or {}
     proof_doc = local.get("proof", "") if local_only else proof_doc
-    return fill("IMPLEMENTER.md", {
+    return with_decisions(fill("IMPLEMENTER.md", {
         "path": wt, "m": m, "repo": run.repo, "spec": run.spec, "base": f"origin/{base}", "notes": run.notes,
         "skill dir": Path(__file__).resolve().parent,
         "skill dir": Path(__file__).resolve().parent, "label": local.get("label", ""),
         "proof": proof_doc or "", "report": "<report>", "key": key}, {
         "continuing": continuing, "localOnly": local_only, "runProved": bool(proof_doc) and not local_only,
         "proved": bool(proof_doc), "notProved": not proof_doc, "decided": (run.notes / "decisions.md").is_file(),
-        "covered": bool(owned_requirements(run, m)), "keyed": bool(key)})
+        "covered": bool(owned_requirements(run, m)), "keyed": bool(key)}),
+        recorded_answers(run, slice_=m), "the issue and the notes below")
 
 
 def merger_brief(run, m, wt, merge, files):
@@ -2883,6 +2912,9 @@ def cmd_review(spec):
                     "path": wt, "spec": spec, "repo": run.repo, "notes": run.notes, "k": k, "findings": findings,
                     "key": key}, {"decided": decided, "keyed": bool(key)})
                     + "\n")
+            answers = recorded_answers(run, round_=k)
+            if answers:
+                fix.write_text(with_decisions(fix.read_text(), answers, "the findings below"))
             run.status(step="review", state="running", summary=f"review round {k}: {len(rules)} finding(s) to fix, "
                        "fixing", next=f"drive-spec review {spec} once the fixes are green", branch=plan["spec_branch"])
             print(f"round {k} raised {len(rules)} finding(s) to fix and {calls_text}")
@@ -3096,7 +3128,7 @@ def cmd_ask(spec, question, blocking, step, ref=None):
     pending_ref = run.notes / "question-ref"
     if ref:
         known = {r for r, _ in questions(run)}
-        unknown = [r for r in ref.split(",") if r.strip() not in known]
+        unknown = [r for r in ref.split(",") if r.strip() not in known and not re.fullmatch(r"#\d+", r.strip())]
         if unknown:
             raise Failed(f"{', '.join(unknown)} is not in questions.md", REFUSE)
         run.notes.mkdir(parents=True, exist_ok=True)
@@ -3137,9 +3169,14 @@ def cmd_answered(spec, answer):
         f.write(f"- {f'[{ref}] ' if ref else ''}{question}\n  Answer: {" ".join(answer.split())}\n")
     (run.notes / "question-ref").unlink(missing_ok=True)
     step = current.get("step") or "resolve"
+    rounds = review_rounds(run) if step == "review" else []
+    with open(run.notes / "answers.jsonl", "a") as f:
+        f.write(json.dumps({"at": stamp(), "step": step, "round": rounds[-1] if rounds else None, "ref": ref,
+                            "question": question, "answer": answer}) + "\n")
     run.status(step=step, state="running", question="", summary=f"operator answered: {one_line(answer, 120)}",
                next=f"carry on with {step}")
-    print(f"recorded on #{spec} and in {run.notes / 'decisions.md'}; implementers read it from their brief")
+    print(f"recorded on #{spec} and in {run.notes / 'decisions.md'}; implementers read it from their brief"
+          + (f", round {rounds[-1]}'s fixer at the top of its brief" if rounds else ""))
     return 0
 
 
@@ -3506,7 +3543,7 @@ def main():
     ak.add_argument("--no-block", dest="blocking", action="store_false",
                     help="a judgement call made on your own the operator may revisit; the run goes on")
     ak.add_argument("--step", help="default: the step in the status file")
-    ak.add_argument("--ref", help="the questions.md ids this question settles, comma-separated: Q1,Q2")
+    ak.add_argument("--ref", help="the questions.md ids this question settles, or the slices whose briefs lead with its answer, comma-separated: Q1,Q2,#12")
     xp = sub.add_parser("explore", help="write the explorer brief for step 5")
     xp.add_argument("spec")
     an = sub.add_parser("answered", help="record the operator's answer on the spec and for the implementers")
