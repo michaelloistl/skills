@@ -1,6 +1,6 @@
 # Tracker
 
-GitHub Issues via the REST API with `gh api`. Never `gh issue` or `gh pr`: they use GraphQL, which the cloud-session GitHub proxy rejects. The issue body format is a load-bearing contract, written by `/to-spec` and `/to-tickets`: headings at `##` level, `## Parent` holding the spec's `#<n>`, `## Blocked by` holding `#<m>` refs.
+GitHub Issues via the REST API with `gh api`. Never `gh issue` or `gh pr`: they use GraphQL, which the cloud-session GitHub proxy rejects. The issue body format is a load-bearing contract, written by `/to-spec` and `/to-tickets`: headings at `##` level, `## Parent` holding the spec's `#<n>`, `## Blocked by` listing `- #<m>` items.
 
 Resolve the repository once, at run start, as `owner/name` from the origin URL; `{owner}/{repo}` placeholders are not used because a cloud session's origin points at a proxy `gh` does not recognise.
 
@@ -17,7 +17,8 @@ REST reports state in lowercase: `open`, `closed`. The issues endpoints also ret
 - **Spec**: identified structurally: it has tracer-bullets and no `## Parent` of its own. Title and labels do not matter.
 - **Discovery** lists every issue and filters locally, never the search endpoint: search indexes lag, and a ticket written seconds ago must be found.
 - **Membership**: a slice is an issue whose first `#N` under `## Parent` is the spec. Textual only: a native sub-issue without `## Parent` is printed as invisible and never built.
-- **Blockers**: the `#<m>` refs under `## Blocked by`, and each open slice's GitHub blocked-by dependencies (`issues/<m>/dependencies/blocked_by`, read afresh on every plan). Blockers that are slices of this spec order the build. Any other is **outside** the spec: it orders nothing, and while it is open the slice is `waiting`.
+- **Blockers**: the refs that open a blocker line, and each open slice's GitHub blocked-by dependencies (`issues/<m>/dependencies/blocked_by`, read afresh on every plan). Blockers that are slices of this spec order the build. Any other is **outside** the spec: it orders nothing, and while it is open the slice is `waiting`.
+- **Blocker line**: under `## Blocked by`, a list item (`-`, `*`, `+` or `1.`, an optional `[ ]`) whose text starts with a ref, or a line of refs and nothing else; anywhere in the body, a line starting `Blocked by:` (bold or not) followed by a ref. Its blockers are the run of refs at that start, joined by `,`, `&`, `and` or spaces: `- #3, #4: the schema, unlike #6` names #3 and #4. Every other `#<n>` is prose, under `## Blocked by` or not: `#570 lands in either order` blocks nothing.
 - **Outside blockers closed**: `start` of a slice with any blocker outside the spec first merges `origin/<base>` into the spec branch and pushes it, as `drive-spec sync-base` does, so the slice builds on what closed its blocker. A conflict refuses, naming the merger and `sync-base` to run before `build` again.
 - **Order**: repeatedly take the slice, open or closed, whose blockers are all taken, lowest number first. Anything left over is a cycle: refuse, naming only the slices on it.
 - **State**, first match wins: `closed` (issue closed; a closed slice's branch may linger on origin, see WORKTREES.md, Remove); `held` (a cloud session and the `localOnly` label); `waiting` (a blocker outside the spec is open); `open-pr` (an open PR into the spec branch from `agent/issue-<m>-*`); `in-flight` (that branch on origin, no PR); `todo`.

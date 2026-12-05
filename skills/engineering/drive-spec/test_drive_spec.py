@@ -71,6 +71,30 @@ class Parsing(unittest.TestCase):
     def test_heading_case_and_trailing_hashes(self):
         self.assertEqual(ds.blockers_of("## BLOCKED BY ##\n#5\n"), [5])
 
+    def test_prose_refs_under_blocked_by_are_not_blockers(self):
+        body = ("## Blocked by\n\n- #568 (duplicate hardware Tag row): same section of the door's Properties.\n\n"
+                "#570 removes the Hardware Slot's own Materials section from the same component. "
+                "The two can land in either order; expect a small conflict.\n\n## Files likely touched\n")
+        self.assertEqual(ds.blockers_of(body), [568])
+
+    def test_refs_inside_a_sentence_are_not_blockers(self):
+        body = "## Blocked by\n\nNone, though #7 touches the same file.\n- see #8 first\n#9: lands first\n"
+        self.assertEqual(ds.blockers_of(body), [])
+
+    def test_a_list_item_names_its_leading_run_of_refs(self):
+        body = "## Blocked by\n\n- #3, #4 and #5: the schema, unlike #6\n* [ ] #7 & #8\n1. #9\n  + #10\n"
+        self.assertEqual(ds.blockers_of(body), [3, 4, 5, 7, 8, 9, 10])
+
+    def test_a_bare_line_of_only_refs(self):
+        self.assertEqual(ds.blockers_of("## Blocked by\n\n#3, #4 and #5\n"), [3, 4, 5])
+
+    def test_blocked_by_line_anywhere_in_the_body(self):
+        body = "Blocked by: #3, #4\n\n## What\n\n**Blocked by:** #5 (see #6)\nNot blocked by: #7\n"
+        self.assertEqual(ds.blockers_of(body), [3, 4, 5])
+
+    def test_none_names_no_blockers(self):
+        self.assertEqual(ds.blockers_of("## Blocked by\n\nNone (can start immediately)\n"), [])
+
     def test_repo_slug(self):
         for url in ["git@github.com:acme/app.git", "https://github.com/acme/app.git/",
                     "http://local_proxy@127.0.0.1:1234/git/acme/app"]:
@@ -115,6 +139,12 @@ class Order(unittest.TestCase):
         self.assertEqual(p["slices"][0]["blockers"], [])
         self.assertEqual(p["slices"][0]["external_blockers"], [3])
         self.assertIn("outside the spec: #3 closed (for #11)", ds.render(p))
+
+    def test_a_slice_mentioned_in_blocked_by_prose_does_not_order(self):
+        p = plan([issue(11, 10, extra="\n## Blocked by\n\n- #5 (the row)\n\n#13 touches the same file.\n"),
+                  issue(13, 10)], outside_states={5: "closed"})
+        self.assertEqual(numbers(p), [11, 13])
+        self.assertEqual(p["slices"][0]["blockers"], [])
 
     def test_mention_without_parent_is_not_a_slice(self):
         p = plan([issue(11, 10), issue(12, extra="See #10.")])

@@ -20,6 +20,10 @@ from pathlib import Path
 
 REF = re.compile(r"#(\d+)\b")
 HEADING = re.compile(r"^#{1,2}\s+(.*?)\s*#*\s*$")
+REFS = r"#\d+\b(?:\s*(?:,|&|\band\b)?\s*#\d+\b)*"
+BLOCKER_ITEM = re.compile(rf"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?({REFS})")
+BLOCKER_BARE = re.compile(rf"^\s*({REFS})\s*[.,;]?\s*$")
+BLOCKED_BY_LINE = re.compile(rf"^\s*(?:\*\*|__)?blocked by(?:\*\*|__)?:(?:\*\*|__)?\s*({REFS})", re.I)
 MARKER = "<!-- implement-spec -->"
 PR_FIELDS = ".[] | {number, head: .head.ref, sha: .head.sha, url: .html_url, merged_at}"
 VERIFY_LOCK = os.environ.get("DRIVE_SPEC_VERIFY_LOCK", "/tmp/drive-spec-verify.lock")
@@ -82,7 +86,11 @@ def parent_of(body):
 
 
 def blockers_of(body):
-    return sorted({int(n) for n in REF.findall(sections(body).get("blocked by", ""))})
+    runs = [m.group(1) for line in sections(body).get("blocked by", "").split("\n")
+            for m in [BLOCKER_ITEM.match(line) or BLOCKER_BARE.match(line)] if m]
+    runs += [m.group(1) for line in (body or "").replace("\r\n", "\n").split("\n")
+             for m in [BLOCKED_BY_LINE.match(line)] if m]
+    return sorted({int(n) for run in runs for n in REF.findall(run)})
 
 
 def cycle_members(edges, nodes):
