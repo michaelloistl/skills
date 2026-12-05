@@ -95,6 +95,8 @@ class GroupTest(unittest.TestCase):
                            [gh(1), gh(2), gh(6, 'pr', closes=[2]), gh(3, state='closed'), gh(4), gh(5, 'pr', 'merged')])
         self.assertEqual(items[1]['phase'], 'working')
         self.assertEqual((items[2]['phase'], items[2]['ask']), ('yours', 'PR #6 open: review and merge'))
+        self.assertEqual(items[2]['waits_on']['n'], 6)
+        self.assertIsNone(items[4]['waits_on'])
         self.assertEqual(items[3]['phase'], 'done')
         self.assertEqual((items[4]['phase'], items[4]['ask']), ('yours', 'issue open, nothing working on it'))
         self.assertEqual(items[5]['phase'], 'done')
@@ -146,8 +148,8 @@ class RenderTest(unittest.TestCase):
 
     def test_a_card_names_kind_number_state_and_age_in_its_border(self):
         c = self.card(12)
-        self.assertIn('╭─ ✓ PR #12 ', c)
-        self.assertIn(' merged  1h00m ─╮', c)
+        self.assertIn('╭─ ✓ no issue · PR #12  merged  ─', c)
+        self.assertIn('─ 1h00m ─╮', c)
         self.assertIn('title 12', c)
 
     def test_a_running_agent_shows_its_last_action(self):
@@ -169,6 +171,17 @@ class RenderTest(unittest.TestCase):
         self.assertIn('○ #21 slice 21', c)
         self.assertIn('enter opens it', c)
         self.assertIn('agents', c)
+
+    def test_a_spec_waiting_on_its_pr_names_it_in_its_border(self):
+        run = {'state': 'done', 'step': 'qa-pr', 'session_id': 'me', 'updated_at': iso(NOW - 5)}
+        items = v.build_items({'a': agent('a', 'Drive spec #7')}, {7: gh(7, subs=[(20, 'closed')]),
+                                                                  8: gh(8, 'pr', 'draft', closes=[7])}, {7: run}, 'me', NOW)
+        lines, _, _ = v.render(items, 100, NOW, None, 'h')
+        self.assertIn('╭─ ▲ SPEC #7  open  · PR #8  draft  ─', '\n'.join(plain(l) for l in lines))
+
+    def test_an_issue_with_a_pr_names_both_in_its_border(self):
+        self.assertIn('╭─ ● SPEC #7  open  · PR #8  draft  ─', self.card(7))
+        self.assertIn('╭─ ● ISSUE #9  open  ─', self.card(9))
 
     def test_an_unread_item_says_so_in_place_of_its_kind_and_state(self):
         c = self.card(30)

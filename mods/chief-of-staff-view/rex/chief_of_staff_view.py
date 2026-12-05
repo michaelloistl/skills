@@ -175,6 +175,7 @@ def build_items(agents, gh, runs, session_id, now):
         running = [a for a in agents_sorted if not a['finished']]
         run_live = bool(run) and run.get('state') in ACTIVE
         open_prs = [p for p in prs if p['state'] in ('open', 'draft')]
+        waits_on = None
         if run and run.get('state') == 'waiting' and run.get('question'):
             phase, ask = 'yours', 'drive-spec asks: ' + ' '.join(run['question'].split())
         elif running or run_live:
@@ -183,6 +184,7 @@ def build_items(agents, gh, runs, session_id, now):
             phase, ask = 'done', ''
         elif open_prs:
             phase, ask = 'yours', f'PR #{open_prs[0]["n"]} {open_prs[0]["state"]}: review and merge'
+            waits_on = open_prs[0]
         elif g and g['state'] in ('open', 'draft'):
             phase, ask = 'yours', f'{"PR" if g["kind"] == "pr" else "issue"} open, nothing working on it'
         elif not g:
@@ -191,7 +193,7 @@ def build_items(agents, gh, runs, session_id, now):
             phase, ask = 'done', ''
         last = max([a['last'] for a in it['agents']] + [parse_time((run or {}).get('updated_at') or '') or 0])
         out.append({'key': key, 'gh': g, 'prs': prs, 'run': run, 'agents': agents_sorted, 'running': running,
-                    'phase': phase, 'ask': ask, 'last': last, 'first': started})
+                    'phase': phase, 'ask': ask, 'waits_on': waits_on, 'last': last, 'first': started})
     return sorted(out, key=lambda i: -i['last'])
 
 
@@ -324,12 +326,21 @@ def item_card(it, width, now, selected, reading, repo=None, gh=None):
     kind, g = kind_of(it), it['gh']
     border = 'white' if selected else color if it['phase'] != 'done' else 'subtle'
     inner_w = width - 6
-    title = [Seg(glyph, fg=color, bold=True)] + ([Seg(' '), Seg(kind, fg='subtle', bold=True)] if kind else [])
-    if it['key'] != 'other':
-        title += [Seg(' '), number(it['key'], repo, gh, fg=color, bold=True)]
-    right = [state_chip('pr' if kind == 'PR' else 'issue', g['state'])] if g else \
-        [Seg('reading…' if reading else 'not read', dim=True)] if it['key'] != 'other' else []
-    right.append(Seg(f' {ago(now - it["last"])}', fg='subtle'))
+    title = [Seg(glyph, fg=color, bold=True), Seg(' ')]
+    pr = it.get('waits_on') or (it['prs'][-1] if it['prs'] else None)
+    if kind == 'PR':  # a PR with no issue: the issue slot says so, the PR takes the PR slot
+        title.append(Seg('no issue', fg='subtle', bold=True))
+        pr = g
+    elif it['key'] == 'other':
+        title.append(Seg(kind, fg='subtle', bold=True))
+    else:
+        title += ([Seg(kind, fg='subtle', bold=True), Seg(' ')] if kind else []) + \
+            [number(it['key'], repo, gh, fg=color, bold=True), Seg(' ')]
+        title.append(state_chip('issue', g['state']) if g else Seg('reading…' if reading else 'not read', dim=True))
+    if pr:  # the PR the item waits on, else its latest
+        title += [Seg(' · ', fg='subtle'), Seg('PR ', fg='subtle', bold=True),
+                  number(pr['n'], repo, gh, fg=color, bold=True), Seg(' '), state_chip('pr', pr['state'])]
+    right = [Seg(ago(now - it['last']), fg='subtle')]
     inner = [linked(t, repo, gh, bold=True, dim=not g and it['key'] != 'other')
              for t in dsv.wrap(title_of(it), inner_w, 2)]
     if it['ask']:
