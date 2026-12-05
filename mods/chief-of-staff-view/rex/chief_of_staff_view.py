@@ -123,9 +123,10 @@ def refs_of(agent, agents):
     return []
 
 
-def parse_gh(j, subs=()):
+def parse_gh(j, subs=(), pull=None):
     """An issue or PR from `gh api repos/<repo>/issues/<n>`: kind, state (open, draft, merged, closed), the issues
-    a PR's body closes, and an issue's sub-issues."""
+    a PR's body closes, and an issue's sub-issues. `pull`, an open PR's `…/pulls/<n>`, says whether it conflicts
+    with its base."""
     pr = j.get('pull_request')
     state = 'merged' if pr and pr.get('merged_at') else j.get('state') or '?'
     if pr and state == 'open' and j.get('draft'):
@@ -133,7 +134,7 @@ def parse_gh(j, subs=()):
     return {'n': j['number'], 'title': j.get('title') or '', 'kind': 'pr' if pr else 'issue', 'state': state,
             'closes': [int(x) for x in CLOSES.findall(j.get('body') or '')] if pr else [],
             'subs': [{'n': x['number'], 'state': x.get('state') or '?', 'title': x.get('title') or ''} for x in subs],
-            'url': j.get('html_url')}
+            'url': j.get('html_url'), 'conflict': (pull or {}).get('mergeable_state') == 'dirty'}
 
 
 def gh_due(entry, now):
@@ -183,10 +184,13 @@ def build_items(agents, gh, runs, session_id, now):
         elif key == 'other':
             phase, ask = 'done', ''
         elif open_prs:
-            phase, ask = 'yours', f'PR #{open_prs[0]["n"]} {open_prs[0]["state"]}: review and merge'
+            p = open_prs[0]
+            phase, ask = 'yours', f'PR #{p["n"]} {p["state"]}: ' + \
+                ('resolve its merge conflicts' if p.get('conflict') else 'review and merge')
             waits_on = open_prs[0]
         elif g and g['state'] in ('open', 'draft'):
-            phase, ask = 'yours', f'{"PR" if g["kind"] == "pr" else "issue"} open, nothing working on it'
+            phase, ask = 'yours', 'PR conflicts with its base: resolve its merge conflicts' if g.get('conflict') else \
+                f'{"PR" if g["kind"] == "pr" else "issue"} open, nothing working on it'
         elif not g:
             phase, ask = 'working' if running else 'done', ''
         else:
@@ -222,6 +226,12 @@ def state_color(kind, state):
 
 def state_chip(kind, state):
     return Seg(f' {state} ', fg='ink', bg=state_color(kind, state), bold=True)
+
+
+def pr_chips(pr):
+    """A PR's state chip, then a red `conflict` chip while it conflicts with its base."""
+    return [state_chip('pr', pr['state'])] + \
+        ([Seg(' '), Seg(' conflict ', fg='ink', bg='error', bold=True)] if pr.get('conflict') else [])
 
 
 def kind_of(it):
@@ -261,14 +271,14 @@ def issue_url(n, repo, gh=None):
 
 
 def linked(text, repo, gh=None, **style):
-    """`text` as segments in `style`, each `#n` in it a link that opens on click."""
+    """`text` as segments in `style`, each `#n` in it a terminal hyperlink (OSC 8): the terminal underlines it on
+    hover and opens it on cmd+click, and a plain click acts on the row it sits in."""
     out, at = [], 0
     for m in NUM.finditer(text):
         if m.start() > at:
             out.append(Seg(text[at:m.start()], **style))
         url = issue_url(int(m.group(1)), repo, gh)
-        out.append(Seg(m.group(0), **{**style, 'fg': 'suggestion', 'flex': False}, hit=('open', url) if url else None,
-                       link=url))
+        out.append(Seg(m.group(0), **{**style, 'fg': 'suggestion', 'flex': False}, link=url))
         at = m.end()
     if at < len(text):
         out.append(Seg(text[at:], **style))
@@ -277,7 +287,7 @@ def linked(text, repo, gh=None, **style):
 
 def number(n, repo, gh=None, **style):
     url = issue_url(n, repo, gh)
-    return Seg(f'#{n}', **style, hit=('open', url) if url else None, link=url)
+    return Seg(f'#{n}', **style, link=url)
 
 
 def label(text, color='subtle'):
@@ -302,7 +312,7 @@ def structure(it, inner_w, selected, repo=None, gh=None):
     for p in it['prs']:
         rows.append([label('PR'), number(p['n'], repo, gh, fg='suggestion', bold=True), Seg(' '),
                      *linked(p['title'], repo, gh, flex=True), Seg('', fill=True), Seg(' '),
-                     state_chip('pr', p['state'])])
+                     *pr_chips(p)])
     if subs:
         tail = f'  {done}/{len(subs)} closed'
         rows.append([label('slices'), Seg(bar(done, len(subs), max(4, min(24, inner_w - LABEL_W - len(tail)))),
@@ -339,7 +349,7 @@ def item_card(it, width, now, selected, reading, repo=None, gh=None):
         title.append(state_chip('issue', g['state']) if g else Seg('reading…' if reading else 'not read', dim=True))
     if pr:  # the PR the item waits on, else its latest
         title += [Seg(' · ', fg='subtle'), Seg('PR ', fg='subtle', bold=True),
-                  number(pr['n'], repo, gh, fg=color, bold=True), Seg(' '), state_chip('pr', pr['state'])]
+                  number(pr['n'], repo, gh, fg=color, bold=True), Seg(' '), *pr_chips(pr)]
     right = [Seg(ago(now - it['last']), fg='subtle')]
     inner = [linked(t, repo, gh, bold=True, dim=not g and it['key'] != 'other')
              for t in dsv.wrap(title_of(it), inner_w, 2)]
@@ -403,7 +413,7 @@ def order(items):
 # ── the app ─────────────────────────────────────────────────────────────────
 
 LIST_HINTS = '↑↓ select · ⏎ open run or issue · o open on GitHub · r refresh · q quit'
-RUN_HINTS = 'esc back · ←→ switch run · ⏎ open PR · click a # to open it · q quit'
+RUN_HINTS = 'esc back · ←→ switch run · ⏎ open PR · ⌘-click a # to open it · q quit'
 
 
 class App:
@@ -489,7 +499,10 @@ class App:
             subs = []
             if not j.get('pull_request') and (j.get('sub_issues_summary') or {}).get('total'):
                 subs = json.loads(dsv.run(['gh', 'api', f'repos/{self.repo}/issues/{n}/sub_issues'], timeout=30))
-            return parse_gh(j, subs)
+            pull = None
+            if j.get('pull_request') and j.get('state') == 'open':
+                pull = json.loads(dsv.run(['gh', 'api', f'repos/{self.repo}/pulls/{n}'], timeout=30))
+            return parse_gh(j, subs, pull)
         except (RuntimeError, ValueError, KeyError):
             return None
 
@@ -592,15 +605,10 @@ class App:
             return
         hit = hit_at(self.lines[y], col)
         if self.run_view:
-            if hit:
+            if hit and hit[0] != 'open':  # links open on cmd+click, through the terminal
                 self.run_view.act(hit)
-        elif hit and hit[0] == 'open':
-            self.open_url(hit[1])
-        elif hit and hit[0] == 'row':
-            if hit[1] == self.selected:
-                self.open_item()
-            else:
-                self.selected = hit[1]
+        elif hit and hit[0] == 'row':  # a click only selects: ⏎ opens, ⌘-click opens a link
+            self.selected = hit[1]
 
     # ── drawing
 

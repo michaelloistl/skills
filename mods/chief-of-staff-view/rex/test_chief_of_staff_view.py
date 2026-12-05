@@ -7,6 +7,14 @@ import unittest
 import chief_of_staff_view as v
 from drive_spec_view import cw, hit_at, plain
 
+
+def link_at(line, col):
+    x = 0
+    for s in line:
+        if x <= col < x + cw(s.text):
+            return s.link
+        x += cw(s.text)
+
 NOW = 1_800_000_000.0
 
 
@@ -70,6 +78,9 @@ class GroupTest(unittest.TestCase):
         issue = v.parse_gh({'number': 567, 'state': 'open', 'body': 'Fixes #1'},
                            [{'number': 569, 'state': 'closed', 'title': 's'}])
         self.assertEqual((issue['kind'], issue['closes'], issue['subs'][0]['n']), ('issue', [], 569))
+        self.assertFalse(pr['conflict'])
+        self.assertTrue(v.parse_gh({'number': 580, 'state': 'open', 'pull_request': {}},
+                                   pull={'mergeable_state': 'dirty'})['conflict'])
 
     def test_merged_and_closed_are_read_once_open_every_minute(self):
         self.assertTrue(v.gh_due(None, NOW))
@@ -183,6 +194,15 @@ class RenderTest(unittest.TestCase):
         self.assertIn('╭─ ● SPEC #7  open  · PR #8  draft  ─', self.card(7))
         self.assertIn('╭─ ● ISSUE #9  open  ─', self.card(9))
 
+    def test_a_conflicting_pr_says_so_beside_its_state(self):
+        run = {'state': 'done', 'step': 'qa-pr', 'session_id': 'me', 'updated_at': iso(NOW - 5)}
+        pr = {**gh(8, 'pr', 'draft', closes=[7]), 'conflict': True}
+        items = v.build_items({'a': agent('a', 'Drive spec #7')}, {7: gh(7), 8: pr}, {7: run}, 'me', NOW)
+        self.assertEqual(items[0]['ask'], 'PR #8 draft: resolve its merge conflicts')
+        text = '\n'.join(plain(l) for l in v.render(items, 100, NOW, None, 'h')[0])
+        self.assertIn('· PR #8  draft   conflict  ─', text)
+        self.assertRegex(text, r'PR        #8 title 8 +draft   conflict   │')
+
     def test_an_unread_item_says_so_in_place_of_its_kind_and_state(self):
         c = self.card(30)
         self.assertIn('╭─ ✓ #30 ', c)
@@ -205,15 +225,17 @@ class RenderTest(unittest.TestCase):
         ends = {len(t.rstrip(' ║')) for t in rows}
         self.assertEqual(len(ends), 1, rows)
 
-    def test_every_issue_number_opens_its_page(self):
+    def test_every_issue_number_links_its_page_and_a_click_on_it_acts_on_its_card(self):
         lines, _, _ = v.render(self.items, 100, NOW, 7, 'h', repo='o/r', gh={8: {'url': 'https://x/8'}})
         text = [plain(l) for l in lines]
         y = next(k for k, t in enumerate(text) if 'PR        #8' in t)
-        self.assertEqual(hit_at(lines[y], text[y].index('#8')), ('open', 'https://x/8'))
+        self.assertEqual(link_at(lines[y], text[y].index('#8')), 'https://x/8')
+        self.assertEqual(hit_at(lines[y], text[y].index('#8')), ('row', 7))
         y = next(k for k, t in enumerate(text) if '● Fix #9' in t)
-        self.assertEqual(hit_at(lines[y], text[y].index('#9')), ('open', 'https://github.com/o/r/issues/9'))
+        self.assertEqual(link_at(lines[y], text[y].index('#9')), 'https://github.com/o/r/issues/9')
         y = next(k for k, t in enumerate(text) if '═ ● SPEC #7' in t)
-        self.assertEqual(hit_at(lines[y], text[y].index('#7')), ('open', 'https://github.com/o/r/issues/7'))
+        self.assertEqual(link_at(lines[y], text[y].index('#7')), 'https://github.com/o/r/issues/7')
+        self.assertEqual(hit_at(lines[y], text[y].index('#7')), ('row', 7))
         self.assertEqual(hit_at(lines[y], 2), ('row', 7))
 
     def test_cards_keep_their_order_as_activity_changes(self):
@@ -242,13 +264,12 @@ class AppTest(unittest.TestCase):
         a.items.reverse()  # a reorder keeps the selected item
         self.assertEqual(a.current()['key'], 2)
 
-    def test_a_click_selects_and_a_second_click_opens(self):
+    def test_a_click_only_selects(self):
         a = self.app()
         a.lines, a.head = [[v.Seg('x', hit=('row', 2))]], 0
         a.on_mouse(0, 0, 0)
-        self.assertEqual((a.selected, a.opened), (2, []))
         a.on_mouse(0, 0, 0)
-        self.assertEqual(a.opened, [2])
+        self.assertEqual((a.selected, a.opened), (2, []))
 
     def test_esc_leaves_the_run_view(self):
         a = self.app()
