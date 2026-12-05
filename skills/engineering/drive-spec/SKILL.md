@@ -10,7 +10,7 @@ disable-model-invocation: true
 
 Drive a spec issue from its tracer-bullet issues to one draft PR `spec branch → base`. Each slice is built in its own worktree and merged into the spec branch, which lives in a worktree of its own. The checkout you are standing in is never touched, so several sessions can drive several specs in one repo at once.
 
-The tickets are a task graph. Slices whose blockers have all closed form the **frontier**. State lives only in the tracker and the branches, so any session can resume any spec, and the same slice never builds twice.
+The tickets are a task graph. Slices whose blockers have all closed form the **frontier**; a blocker outside the spec counts too, and a slice that starts after one closes starts from a spec branch holding base. State lives only in the tracker and the branches, so any session can resume any spec, and the same slice never builds twice.
 
 `drive-spec`, the script beside this file, runs every deterministic part of a step; `drive-spec --help` lists its commands. Its refusals (exit 2) name the broken rule: fix that, never route around it. A change never edits what judges it: `verify` stops a worktree after `maxReds` reds in a row, `integrate` refuses a deleted test or changed gate file its deviations leave out, and the reviewer reads the rules from base. A red verdict stands for its head: `verify` never reruns it, and only a new commit gets a new verdict. A red a subagent reports, a suspected flake included, goes back to a fixer with the failing test named, or to the operator through `drive-spec ask` when no one can trace its cause; the dispatcher runs `verify` only on a head no gate has judged.
 
@@ -40,7 +40,7 @@ An interim notification from a background subagent gets a one-line status; act o
 
    `runProof` is a file in the repo saying how to run a change and watch it work: start the app or service, call it, look at the result. Every other slice's implementer follows it after the gate and reports what it saw, which goes in the slice PR's `Verification:`. Default: `.claude/skills/verify/SKILL.md` when the base branch has one; `false` turns it off.
 
-2. **Guard the spec.** Run `drive-spec plan <spec>`, the script beside this file. It discovers the tracer-bullets and their blockers, orders them, and gives each slice's state: `closed`, `open-pr`, `in-flight`, `todo` or `held`. Exit 2 refuses the spec, with the reason on its `refuse:` line: run `drive-spec finish <spec> refused`, and stop. Done when the plan is printed: printed without `--json` in step 2, it also marks step 3 begun. Whenever a later step needs slice states again, run `drive-spec plan <spec> --json` rather than re-deriving them.
+2. **Guard the spec.** Run `drive-spec plan <spec>`, the script beside this file. It discovers the tracer-bullets and their blockers, orders them, and gives each slice's state: `closed`, `held`, `waiting` (on an open blocker outside the spec), `open-pr`, `in-flight` or `todo`. Exit 2 refuses the spec, with the reason on its `refuse:` line: run `drive-spec finish <spec> refused`, and stop. Done when the plan is printed: printed without `--json` in step 2, it also marks step 3 begun. Whenever a later step needs slice states again, run `drive-spec plan <spec> --json` rather than re-deriving them.
 
 3. **Open the spec worktree.** Branch `agent/local-spec-<n>-<slug>` — the `local-` segment is load-bearing: a repo whose CI advances specs off merges into `agent/spec-*` would otherwise dispatch the next slice itself on every merge here and build it twice. `drive-spec open <spec> --base <base>` reuses the worktree, resumes the branch from origin, or cuts it from `origin/<base>` and pushes it, bootstraps a new worktree (its log is `<notes>/logs/bootstrap-spec-<n>.log`), and writes `branch` and `base` to the status file. Done when it prints the worktree: it is then on the spec branch at origin's HEAD.
 
@@ -53,7 +53,7 @@ An interim notification from a background subagent gets a one-line status; act o
    - 6: agents or gates still run, detached: run the same command again. It adopts them, so no slice builds twice.
    - 5: act on the inbox notes (STATUS.md, Inbox), then run it again.
    - 4: a slice halted, on its `halted #<m>: <reason>` line: `build` has run `drive-spec halt`, which finished the run. Stop. When the operator fixes the cause on the base branch, resume with `drive-spec sync-base <spec>`, then `unblock`.
-   - 7: `stop: ceiling` or `stop: held`: `build` has finished the run as paused. Stop.
+   - 7: `stop: ceiling`, `stop: held` or `stop: waiting`: `build` has finished the run as paused. Stop. After `waiting`, `drive-spec next` prints the `build` that resumes it once the named issues close; that `build` takes base in before it starts a slice that waited.
    - 1: a failed tracker or git call, which halts nothing: run the same command again. A second exit 1 in a row with the same message is not transient: stop and ask the operator (STATUS.md, Questions).
    - 2: a refusal, such as the `agent` command missing from the PATH, a slice carrying `agent:blocked` (once the operator says it is fixed, `drive-spec unblock <spec> <m>` clears it: the `agent:*` labels are drive-spec's to set and clear, never the orchestrator's), or another `build` of the spec still running: fix what it names, never route around it.
 

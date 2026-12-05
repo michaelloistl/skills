@@ -17,9 +17,10 @@ REST reports state in lowercase: `open`, `closed`. The issues endpoints also ret
 - **Spec**: identified structurally: it has tracer-bullets and no `## Parent` of its own. Title and labels do not matter.
 - **Discovery** lists every issue and filters locally, never the search endpoint: search indexes lag, and a ticket written seconds ago must be found.
 - **Membership**: a slice is an issue whose first `#N` under `## Parent` is the spec. Textual only: a native sub-issue without `## Parent` is printed as invisible and never built.
-- **Blockers**: the `#<m>` refs under `## Blocked by`. Only blockers that are slices of this spec order the build; any other is printed and ignored.
+- **Blockers**: the `#<m>` refs under `## Blocked by`, and each open slice's GitHub blocked-by dependencies (`issues/<m>/dependencies/blocked_by`, read afresh on every plan). Blockers that are slices of this spec order the build. Any other is **outside** the spec: it orders nothing, and while it is open the slice is `waiting`.
+- **Outside blockers closed**: `start` of a slice with any blocker outside the spec first merges `origin/<base>` into the spec branch and pushes it, as `drive-spec sync-base` does, so the slice builds on what closed its blocker. A conflict refuses, naming the merger and `sync-base` to run before `build` again.
 - **Order**: repeatedly take the slice, open or closed, whose blockers are all taken, lowest number first. Anything left over is a cycle: refuse, naming only the slices on it.
-- **State**, first match wins: `closed` (issue closed; a closed slice's branch may linger on origin, see WORKTREES.md, Remove); `held` (a cloud session and the `localOnly` label); `open-pr` (an open PR into the spec branch from `agent/issue-<m>-*`); `in-flight` (that branch on origin, no PR); `todo`.
+- **State**, first match wins: `closed` (issue closed; a closed slice's branch may linger on origin, see WORKTREES.md, Remove); `held` (a cloud session and the `localOnly` label); `waiting` (a blocker outside the spec is open); `open-pr` (an open PR into the spec branch from `agent/issue-<m>-*`); `in-flight` (that branch on origin, no PR); `todo`.
 - A failed tracker or git call fails the plan loudly, never an empty plan: an empty one would refuse the spec for the wrong reason.
 
 ## Labels
@@ -44,7 +45,7 @@ Spec PR: #<pr>
 _Updated <ISO timestamp> from <hostname>._
 ```
 
-Every slice in build order; closed slices ticked; `← building` on open slices labelled `agent:in-progress`; held slices marked; the spec PR line once it exists.
+Every slice in build order; closed slices ticked; `← building` on open slices labelled `agent:in-progress`; held slices marked; waiting slices marked `← waits on #<b>`; the spec PR line once it exists.
 
 ## Status comment
 
@@ -57,6 +58,7 @@ A fresh comment on the spec issue as the run's last action, never an edit: edits
 | conflicts | `drive-spec halted before building: the spec and its slices disagree.`, then the list from `conflicts.md` | `conflicts.md` is empty |
 | ceiling | `drive-spec paused at maxSlices: <landed> of <k> slices landed.` | |
 | held | `drive-spec paused: only held slices remain (#<m>, …). Resume in a local session.` | no slice is held |
+| waiting | `drive-spec paused: what is left waits on issues outside the spec: #<b> (for #<m>, …), …. Resume once they close.` The status file's `next` is the `build` command, with the run's flags | no slice is waiting |
 | refused | `drive-spec refused #<spec>: <the plan's refuse line>.` | the plan does not refuse |
 
 ## Integration and landing

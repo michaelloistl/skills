@@ -123,13 +123,16 @@ def cycle_members(edges, nodes):
 DEFERRED = "agent:deferred"
 
 
-def build_plan(spec, issues, heads, open_prs, sub_issues=(), held_label=None, cloud=False):
+def build_plan(spec, issues, heads, open_prs, sub_issues=(), held_label=None, cloud=False, native_blockers=None,
+               outside_states=None):
     """The run's plan from tracker and branch facts alone.
 
     spec: the spec issue; issues: every issue whose body may reference it;
     heads: branch names on origin; open_prs: head refs of open PRs into the spec branch;
-    sub_issues: native sub-issue numbers of the spec.
+    sub_issues: native sub-issue numbers of the spec; native_blockers: a slice's GitHub blocked-by issues, by slice;
+    outside_states: `open` or `closed` for blockers outside the spec, any one missing read as open.
     """
+    native_blockers, outside_states = native_blockers or {}, outside_states or {}
     n = spec["number"]
     plan = {"spec": n, "title": spec.get("title", ""), "refuse": None}
 
@@ -152,7 +155,7 @@ def build_plan(spec, issues, heads, open_prs, sub_issues=(), held_label=None, cl
 
     edges, external = {}, {}
     for m, i in slices.items():
-        refs = blockers_of(i.get("body"))
+        refs = sorted(set(blockers_of(i.get("body"))) | set(native_blockers.get(m, ())))
         edges[m] = [b for b in refs if b in slices]
         external[m] = [b for b in refs if b not in slices]
 
@@ -183,10 +186,13 @@ def build_plan(spec, issues, heads, open_prs, sub_issues=(), held_label=None, cl
         pr = next((p for p in open_prs if p["head"].startswith(prefix)), None)
         branch = next((h for h in heads if h.startswith(prefix)), None)
         labels = i.get("labels", [])
+        waiting_on = [b for b in external[m] if outside_states.get(b) != "closed"]
         if i.get("state") == "closed":
-            state = "closed"
+            state, waiting_on = "closed", []
         elif cloud and held_label and held_label in labels:
             state = "held"
+        elif waiting_on:
+            state = "waiting"
         elif pr:
             state, branch = "open-pr", pr["head"]
         elif branch:
@@ -199,6 +205,7 @@ def build_plan(spec, issues, heads, open_prs, sub_issues=(), held_label=None, cl
             "state": state,
             "blockers": edges[m],
             "external_blockers": external[m],
+            "waiting_on": waiting_on,
             "labels": labels,
             "branch": branch if state != "closed" else None,
             "pr": pr["number"] if pr and state == "open-pr" else None,
@@ -218,11 +225,13 @@ def render(plan):
     for s in plan["slices"]:
         state = f"open-pr #{s['pr']}" if s["pr"] else s["state"]
         after = f"  after {', '.join(f'#{b}' for b in s['blockers'])}" if s["blockers"] else ""
+        waits = f"  waits on {', '.join(f'#{b}' for b in s['waiting_on'])}" if s["waiting_on"] else ""
         num = f"#{s['number']}"
-        lines.append(f"  {num:<{width}}  {state:<12} {s['title']}{after}")
-    ext = [f"#{b} (for #{s['number']})" for s in plan["slices"] for b in s["external_blockers"]]
+        lines.append(f"  {num:<{width}}  {state:<12} {s['title']}{after}{waits}")
+    ext = [f"#{b} {'open' if b in s['waiting_on'] else 'closed'} (for #{s['number']})"
+           for s in plan["slices"] if s["state"] != "closed" for b in s["external_blockers"]]
     if ext:
-        lines.append("outside the spec, ignored: " + ", ".join(ext))
+        lines.append("outside the spec: " + ", ".join(ext))
     if plan.get("deferred"):
         lines.append(f"deferred ({DEFERRED}, ships in its own PR, not built): "
                      + ", ".join(f"#{m}" for m in plan["deferred"]))
@@ -436,9 +445,36 @@ def fetch(run):
     return spec_issue, issues, heads, open_prs, sub_issues
 
 
+def blocker_facts(run, issues):
+    """Each open slice's GitHub blocked-by issues, and the state of every blocker of an open slice outside the spec.
+    Read afresh on each plan: adding a dependency need not move an issue's `updated_at`, which the cache keys on."""
+    known = {i["number"]: i for i in issues}
+    slices = {m: i for m, i in known.items() if i.get("pull_request") is None and m != run.spec
+              and parent_of(i.get("body")) == run.spec and DEFERRED not in i.get("labels", [])}
+    native, states = {}, {}
+    for m, i in sorted(slices.items()):
+        if i.get("state") == "closed":
+            continue
+        try:
+            found = json_lines(gh("--paginate", f"repos/{run.repo}/issues/{m}/dependencies/blocked_by",
+                                  "--jq", ".[] | {number, state}"))
+        except Failed as e:
+            if "404" not in str(e):
+                raise
+            found = []
+        native[m] = [b["number"] for b in found]
+        states.update((b["number"], b["state"]) for b in found)
+        for b in set(blockers_of(i.get("body"))) - set(slices) - set(states):
+            states[b] = known[b]["state"] if b in known else \
+                json.loads(gh(f"repos/{run.repo}/issues/{b}", "--jq", "{state}"))["state"]
+    return native, states
+
+
 def make_plan(run):
     label = (run.config.get("localOnly") or {}).get("label")
-    return build_plan(*fetch(run), held_label=label, cloud=run.cloud)
+    facts = fetch(run)
+    native, states = blocker_facts(run, facts[1])
+    return build_plan(*facts, held_label=label, cloud=run.cloud, native_blockers=native, outside_states=states)
 
 
 def cmd_plan(spec, as_json):
@@ -1199,6 +1235,7 @@ def progress_body(plan, base, spec_pr):
     for s in plan["slices"]:
         done = s["state"] == "closed"
         mark = (" ← held for a local run" if s["state"] == "held"
+                else f" ← waits on {', '.join(f'#{b}' for b in s['waiting_on'])}" if s["state"] == "waiting"
                 else " ← building" if not done and "agent:in-progress" in s["labels"] else "")
         lines.append(f"- [{'x' if done else ' '}] #{s['number']} {s['title']}{mark}")
     if spec_pr:
@@ -1329,7 +1366,7 @@ def pick(plan, running=(), parallel=True, max_slices=None, landed=0, local_label
     """What to do next from the plan alone: picks with their action, or why the run stops."""
     by = {s["number"]: s for s in plan["slices"]}
     open_ = [s for s in plan["slices"] if s["state"] != "closed"]
-    out = {"picks": [], "running": [], "stop": None, "blocked": [], "held": [], "landed": landed}
+    out = {"picks": [], "running": [], "stop": None, "blocked": [], "held": [], "waiting": {}, "landed": landed}
     if not open_:
         out["stop"] = "done"
         return out
@@ -1339,11 +1376,15 @@ def pick(plan, running=(), parallel=True, max_slices=None, landed=0, local_label
         return out
     out["running"] = running = sorted(m for m in set(running) if m in by and by[m]["state"] != "closed")
     out["held"] = [s["number"] for s in open_ if s["state"] == "held"]
+    for s in open_:
+        for b in s.get("waiting_on", []):
+            out["waiting"].setdefault(str(b), []).append(s["number"])
+    out["waiting"] = {b: out["waiting"][b] for b in sorted(out["waiting"], key=int)}
 
     def local(s):
         return bool(local_label) and local_label in s["labels"]
 
-    ready = sorted((s for s in open_ if s["state"] != "held" and s["number"] not in running
+    ready = sorted((s for s in open_ if s["state"] not in ("held", "waiting") and s["number"] not in running
                     and all(by[b]["state"] == "closed" for b in s["blockers"])), key=lambda s: s["number"])
     room = None if max_slices is None else max(0, max_slices - landed - len(running))
     if cap is not None:
@@ -1364,8 +1405,13 @@ def pick(plan, running=(), parallel=True, max_slices=None, landed=0, local_label
         if not parallel:
             break
     if not out["picks"] and not running:
-        out["stop"] = "ceiling" if max_slices is not None and landed >= max_slices else "held"
+        out["stop"] = ("ceiling" if max_slices is not None and landed >= max_slices
+                       else "waiting" if out["waiting"] else "held")
     return out
+
+
+def waiting_list(waiting):
+    return ", ".join(f"#{b} (for {', '.join(f'#{m}' for m in ms)})" for b, ms in waiting.items())
 
 
 def render_picks(f):
@@ -1376,6 +1422,8 @@ def render_picks(f):
     lines += [f"running #{m}" for m in f["running"]]
     if f["stop"] == "ceiling":
         lines.append(f"stop: ceiling, {f['landed']} landed this run")
+    elif f["stop"] == "waiting":
+        lines.append("stop: waiting, what is left waits on issues outside the spec: " + waiting_list(f["waiting"]))
     elif f["stop"] == "held":
         lines.append("stop: held, only held slices and those they block remain: "
                      + ", ".join(f"#{m}" for m in f["held"]))
@@ -1608,6 +1656,11 @@ def cmd_start(spec, m, wait=None):
     waiting = [f"#{b}" for b in s["blockers"] if by[b]["state"] != "closed"]
     if waiting:
         raise Failed(f"#{m} is not on the frontier: blocked by {', '.join(waiting)}", REFUSE)
+    if s["waiting_on"]:
+        raise Failed(f"#{m} is not on the frontier: it waits on {', '.join(f'#{b}' for b in s['waiting_on'])}, "
+                     "outside the spec", REFUSE)
+    if s["external_blockers"]:
+        print(take_base(run, plan), flush=True)
 
     ensure_excluded(run)
     wt = run.root / f"issue-{m}"
@@ -2164,10 +2217,16 @@ def cmd_build(spec, sequential, max_slices, wait=None):
 # open, confirm, cleanup
 
 def cmd_sync_base(spec):
-    """Merge `origin/<base>` into the spec branch and push it, as when the operator's fix for a halt landed on base:
-    each slice started after picks it up, and the next integration's gate runs on it."""
     run = Run(spec)
-    plan = checked_plan(run)
+    print(take_base(run, checked_plan(run)))
+    return 0
+
+
+def take_base(run, plan):
+    """Merge `origin/<base>` into the spec branch and push it, as when the operator's fix for a halt, or what a slice
+    waited on outside the spec, landed on base: each slice started after picks it up, and the next integration's gate
+    runs on it."""
+    spec = run.spec
     wt, branch, base = run.root / f"spec-{spec}", plan["spec_branch"], run.base()
     if not wt.is_dir():
         raise Failed(f"no spec worktree at {wt}: `drive-spec open {spec}`", REFUSE)
@@ -2177,18 +2236,17 @@ def cmd_sync_base(spec):
     git(wt, "merge", "--ff-only", "--quiet", f"origin/{branch}")
     if subprocess.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", f"origin/{base}", "HEAD"],
                       capture_output=True).returncode == 0:
-        print(f"{branch} already holds origin/{base}")
-        return 0
+        return f"{branch} already holds origin/{base}"
     merged = subprocess.run(["git", "-C", str(wt), "merge", "--quiet", "--no-edit", f"origin/{base}"],
                             capture_output=True, text=True)
     if merged.returncode:
         files = sh(["git", "-C", str(wt), "diff", "--name-only", "--diff-filter=U"]).split()
         subprocess.run(["git", "-C", str(wt), "merge", "--abort"], capture_output=True)
         raise Failed(f"origin/{base} conflicts with {branch} in {', '.join(files) or 'the merge'}: a merger subagent "
-                     f"in {wt} runs `git merge origin/{base}`, resolves and commits, then this again", REFUSE)
+                     f"in {wt} runs `git merge origin/{base}`, resolves and commits, then `drive-spec sync-base {spec}`",
+                     REFUSE)
     git(wt, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}")
-    print(f"merged origin/{base} into {branch} and pushed {git(wt, 'rev-parse', 'HEAD')[:12]}")
-    return 0
+    return f"merged origin/{base} into {branch} and pushed {git(wt, 'rev-parse', 'HEAD')[:12]}"
 
 
 def cmd_open(spec, base, wait=None):
@@ -3099,12 +3157,17 @@ def next_step(run, status):
         return step, (f"a {subagent(run, 'qa', 'QA')} with the prompt `{qa_prompt(pr)}`, "
                       f"then `drive-spec finish {spec} done`")
     if step == "build":
-        flags = (" --sequential" if status.get("sequential") is True else "") + \
-            (f" --max {status['max']}" if status.get("max") is not None else "")
-        return step, f"`{STEP_COMMANDS[step].format(spec=spec)}{flags}`"
+        return step, f"`{build_command(spec, status)}`"
     if step in STEP_COMMANDS:
         return step, f"`{STEP_COMMANDS[step].format(spec=spec)}`"
     return step or "resolve", f"`drive-spec gate {spec} '<verify>' --base <base>`"
+
+
+def build_command(spec, status):
+    """`build` with the `--sequential` and `--max` that `preview` was given, as the status file holds them."""
+    flags = (" --sequential" if status.get("sequential") is True else "") + \
+        (f" --max {status['max']}" if status.get("max") is not None else "")
+    return STEP_COMMANDS["build"].format(spec=spec) + flags
 
 
 def cmd_next(spec):
@@ -3117,7 +3180,8 @@ def cmd_next(spec):
 # halt and finish
 
 OUTCOMES = {"done": ("done", "qa-pr"), "halted": ("halted", "build"), "conflicts": ("halted", "explore"),
-            "ceiling": ("paused", "build"), "held": ("paused", "build"), "refused": ("halted", "guard")}
+            "ceiling": ("paused", "build"), "held": ("paused", "build"), "waiting": ("paused", "build"),
+            "refused": ("halted", "guard")}
 
 
 def qa_passed(run, spec_pr):
@@ -3236,6 +3300,12 @@ def finish(run, outcome, why=None, slice_=None, step=None, resume=None, left=Non
             if not held:
                 raise Failed("no held slices", REFUSE)
             first = f"drive-spec paused: only held slices remain ({', '.join(held)}). Resume in a local session."
+        elif outcome == "waiting":
+            f = pick(plan)
+            if not f["waiting"]:
+                raise Failed("no slice waits on an issue outside the spec", REFUSE)
+            first = ("drive-spec paused: what is left waits on issues outside the spec: "
+                     f"{waiting_list(f['waiting'])}. Resume once they close.")
     body = first + ("" if outcome == "done" else f"\n`{resume}`") + (f"\n\n{extra}" if extra else "")
     gh(f"repos/{run.repo}/issues/{spec}/comments", "-f", f"body={body}", "--silent")
     known = {}
@@ -3246,8 +3316,9 @@ def finish(run, outcome, why=None, slice_=None, step=None, resume=None, left=Non
         missed = record_misses(run, spec_pr["number"]) if spec_pr else 0
         known = {"branch": plan["spec_branch"], **({"pr_url": spec_pr["url"]} if spec_pr else {})}
     state, default_step = OUTCOMES[outcome]
+    after = build_command(spec, run.current()) if outcome == "waiting" else resume
     run.status(step=step or default_step, state=state, summary=first,
-               next="none" if outcome == "done" else resume, question="", **known)
+               next="none" if outcome == "done" else after, question="", **known)
     print(body)
     if outcome != "refused" and plan["spec_branch"] and missed:
         print(f"recorded {missed} miss(es) of the run's own review in {misses_file(run)}: `drive-spec misses`")

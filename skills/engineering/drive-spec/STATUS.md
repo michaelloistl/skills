@@ -19,7 +19,7 @@ At every step boundary, and within step 6 at each agent launch, landing and halt
 | `worktree` | `drive-spec plan <spec>`, only once `gate` has written `guard`, so a plan read outside a run writes nothing |
 | `preview` | `drive-spec open` |
 | `explore` | `drive-spec preview` (`paused` at `preview` with `--dry-run`); conflicts: `finish conflicts` |
-| `build` | `explored`, `start`, `build`, `land`, `halt`, `finish ceiling\|held` |
+| `build` | `explored`, `start`, `build`, `land`, `halt`, `finish ceiling\|held\|waiting` |
 | `review` | `land` of the last slice, or `frontier` as it stops on `done` while the status still reads `build`; then `drive-spec review` at each round, fix and clean |
 | `confirm` | `drive-spec reviewed` |
 | `cleanup` | `drive-spec confirm` |
@@ -36,7 +36,7 @@ While a gate runs or waits for the host-wide lock, `drive-spec verify` refreshes
 | `running` | the run is working | what it does next |
 | `waiting` | the run has stopped for the operator's answer | what it does once answered |
 | `halted` | a slice went red, step 2 refused the spec, step 10's fix pass went red, or step 11 failed a scenario | the resume command |
-| `paused` | `maxSlices`, only held slices left, or `--dry-run` | the resume command |
+| `paused` | `maxSlices`, only held slices left, only slices waiting on issues outside the spec, or `--dry-run` | the resume command; after `waiting`, the `build` command |
 | `done` | step 11 posted its QA comment with no failed scenario | `none` |
 
 `summary` in step 6 counts progress: `landed 3/7; building #2990, #2991`.

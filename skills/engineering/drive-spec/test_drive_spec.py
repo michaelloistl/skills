@@ -110,11 +110,11 @@ class Order(unittest.TestCase):
         p = plan([issue(12, 10, [11]), issue(11, 10, state="closed")])
         self.assertEqual(numbers(p), [11, 12])
 
-    def test_blockers_outside_the_spec_are_ignored_but_listed(self):
-        p = plan([issue(11, 10, [3])])
+    def test_blockers_outside_the_spec_leave_the_order_alone_and_are_listed(self):
+        p = plan([issue(11, 10, [3])], outside_states={3: "closed"})
         self.assertEqual(p["slices"][0]["blockers"], [])
         self.assertEqual(p["slices"][0]["external_blockers"], [3])
-        self.assertIn("outside the spec, ignored: #3 (for #11)", ds.render(p))
+        self.assertIn("outside the spec: #3 closed (for #11)", ds.render(p))
 
     def test_mention_without_parent_is_not_a_slice(self):
         p = plan([issue(11, 10), issue(12, extra="See #10.")])
@@ -160,6 +160,38 @@ class States(unittest.TestCase):
     def test_two_spec_branches_fail(self):
         with self.assertRaises(ds.Failed):
             plan([issue(11, 10)], ["agent/local-spec-10-a", "agent/local-spec-10-b"])
+
+
+class OutsideBlockers(unittest.TestCase):
+    def test_an_open_blocker_outside_the_spec_makes_the_slice_wait(self):
+        p = plan([issue(11, 10, [3]), issue(12, 10, [11])], outside_states={3: "open"})
+        self.assertEqual(states(p), {11: "waiting", 12: "todo"})
+        self.assertEqual((p["slices"][0]["waiting_on"], p["slices"][1]["waiting_on"]), ([3], []))
+        text = ds.render(p)
+        self.assertIn("#11  waiting      Slice 11  waits on #3", text)
+        self.assertIn("outside the spec: #3 open (for #11)", text)
+
+    def test_a_closed_blocker_outside_the_spec_lets_the_slice_build(self):
+        p = plan([issue(11, 10, [3])], outside_states={3: "closed"})
+        self.assertEqual((states(p), p["slices"][0]["waiting_on"]), ({11: "todo"}, []))
+
+    def test_a_blocker_whose_state_is_unknown_is_open(self):
+        self.assertEqual(states(plan([issue(11, 10, [3])])), {11: "waiting"})
+
+    def test_native_dependencies_are_blockers(self):
+        p = plan([issue(11, 10), issue(12, 10)], native_blockers={11: [12], 12: [4]}, outside_states={4: "open"})
+        self.assertEqual(numbers(p), [12, 11])
+        self.assertEqual(p["slices"][1]["blockers"], [12])
+        self.assertEqual((p["slices"][0]["external_blockers"], p["slices"][0]["state"]), ([4], "waiting"))
+
+    def test_waiting_comes_after_closed_and_held_and_before_branch_states(self):
+        heads = ["agent/local-spec-10-x", "agent/issue-12-a", "agent/issue-13-b"]
+        prs = [{"number": 40, "head": "agent/issue-12-a"}]
+        p = plan([issue(11, 10, [3], state="closed"), issue(12, 10, [3]), issue(13, 10, [3]),
+                  issue(14, 10, [3], labels=["needs:desktop"])], heads, prs, outside_states={3: "open"},
+                 held_label="needs:desktop", cloud=True)
+        self.assertEqual(states(p), {11: "closed", 12: "waiting", 13: "waiting", 14: "held"})
+        self.assertEqual((p["slices"][1]["branch"], p["slices"][2]["branch"]), ("agent/issue-12-a", "agent/issue-13-b"))
 
 
 FAKE_GH = r"""
@@ -235,6 +267,8 @@ elif len(parts) == 2 and parts[0] == "issues" and method == "PATCH":
     st["issues"][parts[1]].update(state=fields["state"])
     touch(parts[1])
     out = issue(parts[1])
+elif parts[:1] == ["issues"] and parts[2:] == ["dependencies", "blocked_by"]:
+    out = [issue(b) for b in st.get("deps", {}).get(parts[1], [])]
 elif parts[:1] == ["issues"] and parts[2:] == ["sub_issues"]:
     out = [{"number": n} for n in st.get("sub_issues", [])]
 elif parts[:1] == ["issues"] and parts[2:] == ["comments"] and method == "GET":
@@ -1069,10 +1103,11 @@ class Land(Cli):
 
 
 def slices(*specs):
-    """Plan slices from (number, state, blockers, labels) tuples, already in build order."""
+    """Plan slices from (number, state, blockers, labels[, waiting_on]) tuples, already in build order."""
     return {"slices": [{"number": n, "title": f"Slice {n}", "state": st, "blockers": list(b), "labels": list(l),
+                        "waiting_on": list(rest[0]) if rest else [],
                         "branch": f"agent/issue-{n}-x" if st in ("in-flight", "open-pr") else None,
-                        "pr": 40 + n if st == "open-pr" else None} for n, st, b, l in specs]}
+                        "pr": 40 + n if st == "open-pr" else None} for n, st, b, l, *rest in specs]}
 
 
 def picked(f):
@@ -1123,6 +1158,28 @@ class Pick(unittest.TestCase):
         f = ds.pick(slices((11, "closed", [], []), (12, "held", [11], []), (13, "todo", [12], [])))
         self.assertEqual((f["stop"], f["held"]), ("held", [12]))
         self.assertIn("stop: held, only held slices and those they block remain: #12", ds.render_picks(f))
+
+    def test_a_waiting_slice_is_not_picked(self):
+        f = ds.pick(slices((11, "waiting", [], [], [3]), (12, "todo", [], [])))
+        self.assertEqual((picked(f), f["stop"]), ([(12, "build")], None))
+
+    def test_only_what_waits_outside_the_spec_stops_naming_the_blockers(self):
+        plan = slices((11, "closed", [], []), (12, "waiting", [11], [], [3, 5]), (13, "todo", [12], []),
+                      (14, "waiting", [], [], [3]))
+        f = ds.pick(plan)
+        self.assertEqual((f["stop"], f["waiting"]), ("waiting", {"3": [12, 14], "5": [12]}))
+        self.assertEqual(ds.render_picks(f),
+                         "stop: waiting, what is left waits on issues outside the spec: #3 (for #12, #14), #5 (for #12)")
+
+    def test_waiting_stops_nothing_while_a_slice_runs_and_yields_to_the_ceiling(self):
+        plan = slices((11, "todo", [], []), (12, "waiting", [], [], [3]))
+        self.assertEqual(ds.pick(plan, running=[11])["stop"], None)
+        self.assertEqual(ds.pick(slices((11, "closed", [], []), (12, "waiting", [], [], [3])), max_slices=1,
+                                 landed=1)["stop"], "ceiling")
+
+    def test_waiting_wins_over_held(self):
+        f = ds.pick(slices((11, "held", [], []), (12, "waiting", [], [], [3])))
+        self.assertEqual(f["stop"], "waiting")
 
     def test_done_and_blocked(self):
         self.assertEqual(ds.pick(slices((11, "closed", [], [])))["stop"], "done")
@@ -1254,6 +1311,81 @@ class SyncBase(Cli):
         self.assertEqual(out.returncode, 2, out.stdout)
         self.assertIn("conflicts with agent/local-spec-10-export in fix.txt", out.stderr)
         self.assertEqual(self.git(self.spec_wt, "status", "--porcelain"), "")
+
+
+class Outside(Cli):
+    """A slice blocked by an issue outside the spec waits for it, then starts from a spec branch holding base."""
+
+    def setUp(self):
+        super().setUp()
+        self.state["issues"]["5"] = self.issue(5, "Fix the factory", "## What\n\nA fix.\n")
+        self.state["issues"]["12"]["body"] = "## Parent\n\n#10\n\n## Blocked by\n\n- #11\n- #5\n"
+        self.save()
+
+    def advance_base(self, text="fixed\n"):
+        work = self.tmp / "base-fix"
+        self.git(self.tmp, "clone", "-q", str(self.origin), str(work))
+        self.commit(work, "fix.txt", text, "Fix the factory")
+        self.git(work, "push", "-q", "origin", "main")
+
+    def close_5(self):
+        self.edit_state(lambda st: st["issues"]["5"].update(state="closed"))
+
+    def test_plan_shows_the_waiting_slices_and_reads_native_dependencies(self):
+        self.edit_state(lambda st: st.update(deps={"11": [6]}) or st["issues"].update(
+            {"6": self.issue(6, "Bump the SDK", "## What\n\nBump.\n")}))
+        out = self.run_ds("plan", "10", "--json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        p = json.loads(out.stdout)
+        self.assertEqual([(s["number"], s["state"], s["waiting_on"]) for s in p["slices"]],
+                         [(11, "waiting", [6]), (12, "waiting", [5])])
+        self.assertIn("outside the spec: #6 open (for #11), #5 open (for #12)", self.run_ds("plan", "10").stdout)
+
+    def test_frontier_stops_on_waiting_and_start_refuses_the_waiting_slice(self):
+        self.land_11()
+        out = self.run_ds("frontier", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout,
+                         "stop: waiting, what is left waits on issues outside the spec: #5 (for #12)\n")
+        out = self.run_ds("start", "10", "12")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("#12 is not on the frontier: it waits on #5, outside the spec", out.stderr)
+
+    def test_start_takes_base_in_once_the_outside_blocker_closed(self):
+        self.land_11()
+        self.advance_base()
+        self.close_5()
+        out = self.run_ds("start", "10", "12")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("merged origin/main into agent/local-spec-10-export and pushed", out.stdout)
+        self.assertEqual(self.git(self.repo, "show", "origin/agent/local-spec-10-export:fix.txt"), "fixed")
+        self.assertEqual((self.repo / ".claude" / "worktrees" / "issue-12" / "fix.txt").read_text(), "fixed\n")
+
+    def test_a_slice_with_no_outside_blocker_starts_without_base(self):
+        self.edit_state(lambda st: st["issues"]["12"].update(body="## Parent\n\n#10\n\n## Blocked by\n\n#11\n"))
+        self.land_11()
+        self.advance_base()
+        out = self.run_ds("start", "10", "12")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("merged origin/main", out.stdout)
+        self.assertFalse((self.repo / ".claude" / "worktrees" / "issue-12" / "fix.txt").exists())
+
+    def test_a_base_that_conflicts_refuses_naming_sync_base(self):
+        self.land_11()
+        self.git(self.spec_wt, "pull", "-q", "origin", "agent/local-spec-10-export")
+        self.commit(self.spec_wt, "fix.txt", "mine\n", "Add fix.txt")
+        self.git(self.spec_wt, "push", "-q", "origin", "HEAD:agent/local-spec-10-export")
+        self.advance_base("theirs\n")
+        self.close_5()
+        out = self.run_ds("start", "10", "12")
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("conflicts with agent/local-spec-10-export in fix.txt", out.stderr)
+        self.assertIn("then `drive-spec sync-base 10`", out.stderr)
+        self.assertFalse((self.repo / ".claude" / "worktrees" / "issue-12").exists())
+
+    def test_finish_waiting_needs_a_waiting_slice(self):
+        self.close_5()
+        self.assertEqual(self.run_ds("finish", "10", "waiting").returncode, 2)
 
 
 class Defer(Cli):
@@ -2086,6 +2218,35 @@ class ParallelBuild(BuildCase):
         st = self.status_file()
         self.assertEqual((st["state"], st["step"]), ("paused", "build"))
         self.assertIn("only held slices remain (#11, #13)", st["summary"])
+
+
+class WaitingBuild(BuildCase):
+    def test_pauses_on_what_waits_outside_the_spec_then_resumes_on_base(self):
+        self.edit_state(lambda st: st["issues"].update({"5": self.issue(5, "Fix the factory", "## What\n\nA fix.\n")})
+                        or st["issues"]["12"].update(body="## Parent\n\n#10\n\n## Blocked by\n\n#11\n#5\n"))
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("preview", "10", "--sequential")
+        out = self.run_ds("build", "10", "--sequential")
+        self.assertEqual(out.returncode, 7, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines()[-1],
+                         "stop: waiting, what is left waits on issues outside the spec: #5 (for #12)")
+        self.assertEqual(self.spawns(12), [])
+        first = "drive-spec paused: what is left waits on issues outside the spec: #5 (for #12). Resume once they close."
+        self.assertEqual(self.comments(10)[-1], first + "\n`/drive-spec 10`")
+        st = self.status_file()
+        self.assertEqual((st["state"], st["step"], st["summary"], st["next"]),
+                         ("paused", "build", first, "drive-spec build 10 --sequential"))
+        self.assertIn("next: drive-spec build 10 --sequential (the run is paused", self.run_ds("next", "10").stdout)
+
+        work = self.tmp / "base-fix"
+        self.git(self.tmp, "clone", "-q", str(self.origin), str(work))
+        self.commit(work, "fix.txt", "fixed\n", "Fix the factory")
+        self.git(work, "push", "-q", "origin", "main")
+        self.edit_state(lambda st: st["issues"]["5"].update(state="closed"))
+        out = self.run_ds("build", "10", "--sequential")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(len(self.spawns(12)), 1)
+        self.assertEqual(self.git(self.repo, "show", "origin/agent/local-spec-10-export:fix.txt"), "fixed")
 
 
 class Guarded(unittest.TestCase):
