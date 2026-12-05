@@ -707,8 +707,8 @@ class App:
 
     def anchor(self, height):
         """The card at the top of the scrolled view, and how far into it the view starts: a redraw puts it back there,
-        so a card growing or moving above it leaves the view still."""
-        if not self.spans or self.run_view:
+        so a card growing or moving above it leaves the view still. At the top the view stays at the top."""
+        if not self.spans or self.run_view or self.scroll <= 0:
             return None
         y = min(self.head, height - 1) + self.scroll
         for key, (top, bottom) in self.spans.items():
@@ -750,6 +750,7 @@ class App:
                 self.scroll = top
             elif bottom >= self.scroll + rows_left:
                 self.scroll = min(top, bottom - rows_left + 1)
+        self.follow_selection = False  # once, after a key moved the selection: a card moving later leaves the view
         self.scroll = max(0, min(self.scroll, max(0, len(self.lines) - head - rows_left)))
         view = self.lines[:head] + self.lines[head + self.scroll:head + self.scroll + rows_left]
         text, until = self.status_line

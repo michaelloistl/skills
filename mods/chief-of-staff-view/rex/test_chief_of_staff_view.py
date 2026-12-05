@@ -307,6 +307,13 @@ class AppTest(unittest.TestCase):
         a.on_mouse(0, 0, 0)
         self.assertEqual((a.selected, a.opened), (None, []))
 
+    def test_the_view_holds_the_card_at_its_top_unless_it_is_at_the_top(self):
+        a = self.app()
+        a.spans, a.head = {1: (2, 6), 2: (7, 12)}, 2
+        self.assertIsNone(a.anchor(20))  # at the top: a card moving to DONE leaves the top in view
+        a.scroll = 6
+        self.assertEqual(a.anchor(20), (2, 1))
+
     def test_esc_leaves_the_run_view(self):
         a = self.app()
         a.run_view = object()
