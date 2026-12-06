@@ -405,5 +405,100 @@ class AppTest(unittest.TestCase):
         self.assertIsNone(a.run_view)
 
 
+def pi_msg(role, at, **message):
+    return {'type': 'message', 'id': f'{role}-{at}', 'timestamp': iso(at), 'message': {'role': role, **message}}
+
+
+def pi_call(cid, at, **args):
+    return pi_msg('assistant', at, stopReason='toolUse',
+                  content=[{'type': 'toolCall', 'id': cid, 'name': 'subagent', 'arguments': args}])
+
+
+class PiTest(unittest.TestCase):
+    def write(self, path, *records):
+        with open(path, 'a') as f:
+            for r in records:
+                f.write(json.dumps(r) + '\n')
+
+    def test_a_pids_file_names_the_pi_session_and_its_file(self):
+        pi = tempfile.mkdtemp()
+        os.makedirs(os.path.join(pi, 'pids'))
+        session = os.path.join(pi, 'sessions', '--x--', 'a_abc.jsonl')
+        with open(os.path.join(pi, 'pids', '42.json'), 'w') as f:
+            json.dump({'sessionId': 'abc', 'cwd': '/x', 'sessionFile': session}, f)
+        self.assertEqual(v.pi_session_of_pid(42, pi), ('abc', '/x', session))
+        self.assertIsNone(v.pi_session_of_pid(43, pi))
+        self.assertEqual(v.config_of(session, pi), pi)
+        os.makedirs(os.path.dirname(session))
+        self.write(session, {'type': 'session', 'id': 'abc', 'cwd': '/x'})
+        self.assertEqual(v.pi_header(session)['id'], 'abc')
+        self.assertEqual(v.cwd_of(session), '/x')
+
+    def test_a_pi_sessions_own_turns_name_issues_and_the_last_one_asks(self):
+        path = os.path.join(tempfile.mkdtemp(), 's.jsonl')
+        self.write(path, {'type': 'session', 'id': 'abc', 'cwd': '/x'},
+                   pi_msg('user', NOW - 60, content=[{'type': 'text', 'text': 'next #575'}]),
+                   pi_msg('assistant', NOW - 50, stopReason='toolUse', content=[
+                       {'type': 'toolCall', 'name': 'bash', 'arguments': {'command': 'gh pr view 576'}}]),
+                   pi_msg('toolResult', NOW - 40, toolName='bash', content=[]),
+                   pi_msg('assistant', NOW - 30, stopReason='stop',
+                          content=[{'type': 'text', 'text': 'Two ways.\n\nShould I go with both?'}]))
+        turns = v.Turns()
+        t = next(iter(turns.read(path).values()))
+        self.assertEqual((t['desc'], t['refs'], t['finished'], t['question']),
+                         ('you: next #575', [575, 576], True, 'Should I go with both?'))
+        self.assertEqual(t['action'], ('tool', 'bash gh pr view 576'))
+        self.write(path, pi_msg('user', NOW - 20, content='look at #7'),
+                   pi_msg('assistant', NOW - 10, stopReason='aborted', content=[]))
+        got = turns.read(path)
+        self.assertEqual([t['refs'] for t in got.values()], [[575, 576], [7]])
+        self.assertTrue(all(t['finished'] for t in got.values()))
+
+    def test_pi_subagents_come_from_their_launch_result_and_run_status(self):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, 's.jsonl')
+        run_dir = os.path.join(d, 'run1')
+        os.makedirs(run_dir)
+        self.write(path, {'type': 'session', 'id': 'abc', 'cwd': '/x'},
+                   pi_call('c0', NOW - 900, action='status', id='zzz'),
+                   pi_call('c1', NOW - 600, agent='worker', task='Build #634 sill step\nRead AGENTS.md'),
+                   pi_msg('toolResult', NOW - 599, toolCallId='c1', toolName='subagent',
+                          details={'runId': 'run1', 'asyncDir': run_dir}),
+                   pi_call('c2', NOW - 500, agent='reviewer', task='Review the change for PR 640', **{'async': False}),
+                   pi_msg('toolResult', NOW - 400, toolCallId='c2', toolName='subagent', details={'runId': 'run2'}),
+                   pi_call('c3', NOW - 300, agent='scout', task='Look around'))
+        with open(os.path.join(run_dir, 'status.json'), 'w') as f:
+            json.dump({'state': 'running', 'startedAt': (NOW - 598) * 1000, 'lastActivityAt': (NOW - 5) * 1000,
+                       'steps': [{'agent': 'worker', 'status': 'running', 'currentTool': 'bash',
+                                  'currentToolArgs': 'bin/verify'}]}, f)
+        agents = v.PiAgents().read(path, NOW)
+        self.assertEqual(set(agents), {'run1', 'run2', 'c3'})
+        a = agents['run1']
+        self.assertEqual((a['desc'], a['refs'], a['finished'], a['started'], a['last'], a['action']),
+                         ('Build #634 sill step', [634], False, NOW - 598, NOW - 5, ('tool', 'bash bin/verify')))
+        self.assertEqual((agents['run2']['refs'], agents['run2']['finished']), ([640], True))
+        self.assertEqual((agents['c3']['finished'], agents['c3']['refs']), (False, []))
+        shutil.rmtree(run_dir)  # pi-subagents cleaned the run up: it finished
+        self.assertTrue(v.PiAgents().read(path, NOW)['run1']['finished'])
+        self.assertTrue(v.PiAgents().read(path, NOW + v.STALE_S + 1)['c3']['finished'])
+
+    def test_a_pi_workflows_steps_sit_under_it_and_take_its_numbers(self):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, 's.jsonl')
+        self.write(path, pi_call('c1', NOW - 600, workflowScript="await runs.all([{ key: 'a', task: 'fix #12' }])",
+                                 preflight={'lanes': [{'key': 'a'}, {'key': 'b'}]}),
+                   pi_msg('toolResult', NOW - 599, toolCallId='c1', toolName='subagent',
+                          details={'runId': 'w1', 'asyncDir': d}))
+        with open(os.path.join(d, 'status.json'), 'w') as f:
+            json.dump({'state': 'running', 'steps': [
+                {'agent': 'delegate', 'description': 'Fix the step', 'status': 'complete'},
+                {'agent': 'reviewer', 'status': 'running', 'recentTools': [{'tool': 'read', 'args': 'a.rb'}]}]}, f)
+        agents = v.PiAgents().read(path, NOW)
+        self.assertEqual(agents['w1']['desc'], 'workflow: a, b')
+        self.assertEqual([(agents[k]['desc'], agents[k]['finished'], agents[k]['action']) for k in ('w1/0', 'w1/1')],
+                         [('Fix the step', True, None), ('reviewer', False, ('tool', 'read a.rb'))])
+        self.assertEqual(v.refs_of(agents['w1/1'], agents), [12])
+
+
 if __name__ == '__main__':
     unittest.main()

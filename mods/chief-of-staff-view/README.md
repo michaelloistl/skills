@@ -1,14 +1,14 @@
 # chief-of-staff-view
 
-The issues one Claude session works, as a tree: each issue with its PRs and, for a spec, its drive-spec run and slices, each with its GitHub state. It's built for `/chief-of-staff`, where one session delegates many issues to background subagents. It's a Rex pane, `rex/chief_of_staff_view.py`, a terminal program using only the Python 3 standard library and `gh`. It's read-only.
+The issues one Claude or pi session works, as a tree: each issue with its PRs and, for a spec, its drive-spec run and slices, each with its GitHub state. It's built for `/chief-of-staff`, where one session delegates many issues to background subagents. It's a Rex pane, `rex/chief_of_staff_view.py`, a terminal program using only the Python 3 standard library and `gh`. It's read-only.
 
 It imports `../../drive-spec-view/rex/drive_spec_view.py` for drawing and opens that view's run view in place: keep the two folders side by side.
 
 ## Rex pane
 
 - `alt+cmd+i`, or Toggle Chief of Staff Issues in the command palette, opens the view to the right of the focused pane, or closes it. The action is `chief_of_staff_view` in `rex/chief_of_staff_view.lua`.
-- **Which session:** it follows the pane it opened beside. Every 5 seconds it reads that pane's foreground process through the Rex API and finds its Claude session in `<config>/sessions/<pid>.json`, looking in every config folder: `~/.claude`, `$CLAUDE_CONFIG_DIR`, and each `~/.claude-*`, one per account. The session's transcript and the limits line come from the folder it was found in. When the pane's session changes, it follows the new one. `--transcript <file.jsonl>` shows one session's transcript in place of following a pane.
-- **Items:** every subagent in the session's `subagents/` folder joins the item for the first issue or PR number its description names (`#n`, `PR n`, `spec n`, `issue n`), else its nearest parent's. A PR whose body closes an issue (`Closes #n`, `Fixes #n`, `Resolves #n`) joins that issue. Agents naming no number join one `OTHER` item. The session's own turns join too, for work it does without a subagent: each prompt you typed names the numbers in it and in its `gh issue`/`gh pr` commands, and shows as a `you: …` agent.
+- **Which session:** it follows the pane it opened beside. Every 5 seconds it reads that pane's foreground process through the Rex API and finds its Claude session in `<config>/sessions/<pid>.json`, looking in every config folder: `~/.claude`, `$CLAUDE_CONFIG_DIR`, and each `~/.claude-*`, one per account. The session's transcript and the limits line come from the folder it was found in. With none there, it looks for a pi session in `~/.pi/agent/pids/<pid>.json` (`$PI_CODING_AGENT_DIR` moves it), which the pi extension below writes; its transcript is the pi session file, and its limits come from `~/.pi/agent`. When the pane's session changes, it follows the new one. `--transcript <file.jsonl>` shows one session's transcript, Claude's or pi's, in place of following a pane.
+- **Items:** every subagent in the session's `subagents/` folder joins the item for the first issue or PR number its description names (`#n`, `PR n`, `spec n`, `issue n`), else its nearest parent's. A PR whose body closes an issue (`Closes #n`, `Fixes #n`, `Resolves #n`) joins that issue. Agents naming no number join one `OTHER` item. In a pi session the subagents are its `subagent` launches: each run is an agent, named by its task's first line (a workflow by its mission title or lane keys) and joining the first number that line names, else the first in the whole task; a run of several steps puts each step under it. A run is live while pi-subagents' `status.json` in its `asyncDir` says so, finished once that folder is gone or a foreground run returns, and its last action is the step's current or latest tool. The session's own turns join too, for work it does without a subagent: each prompt you typed names the numbers in it and in its `gh issue`/`gh pr` commands, and shows as a `you: …` agent.
 - **Phase**, the glyph and colour of each item's card:
   - `●` working: an agent or its drive-spec run is running. An agent whose log ends on an interrupt, or silent for an hour, has stopped, though its meta never says it finished.
   - `▲` your move: its drive-spec run asks a question, the session's latest turn ended on a question about it, a PR is open or draft, or the issue is open and nothing works on it.
@@ -33,6 +33,12 @@ printf '%s' "$input" | bash "$HOME/Development/skills/mods/chief-of-staff-view/s
 ```
 
 It writes into the session's own config folder, found from its transcript path, so a status line shared between `CLAUDE_CONFIG_DIR`s keeps each account's limits apart; the view shows the limits of the followed session's account. The numbers are as fresh as the last status line drawn in any of that folder's sessions; older than 15 minutes, the line says how old.
+
+In pi, the extension `pi/chief-of-staff-view.ts` does both jobs: when a session starts it writes `~/.pi/agent/pids/<pid>.json` (`sessionId`, `sessionFile`, `cwd`), removed when it ends, and after each provider response carrying Anthropic's `anthropic-ratelimit-unified-5h`/`-7d` headers (the `claude-bridge` and `anthropic` providers) it writes `~/.pi/agent/rate-limits.json` in the status line's shape. Other providers leave the file as it was, so the line says how old it is. Load it from `~/.pi/agent/settings.json`, then restart pi or run `/reload`:
+
+```json
+{ "extensions": ["~/Development/skills/mods/chief-of-staff-view/pi/chief-of-staff-view.ts"] }
+```
 
 Add the action on each machine whose Rex server should have it, and run the reload there:
 

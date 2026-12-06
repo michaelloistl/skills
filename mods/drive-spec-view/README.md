@@ -39,6 +39,7 @@ claude plugin test mods/drive-spec-view
 - **Refresh:** the status file and logs are read every 2 seconds, dispatch every 10. The spec PR's state, for the shown run and each run in the strip, comes from `gh pr view` every 60 seconds, and never again once merged or closed; after a failed read the next waits 10 minutes. After cleanup the logs are gone, so agent rows go, but the slices still come from the plan.
 - **Keys:** `↑↓`/`jk` or the wheel scroll, `⏎`/`o` open the spec PR (the spec issue before there is one), `←→` or `tab`/`shift-tab` switch between the run strip's runs (a click on a chip does too), `l` tail the running agent's log in a split below (with several running, it asks which by number), `g` show the run's own Rex tab, `s` picker, `r` refresh, `q` close. Nothing in the run view is selected: a click on a `#` opens that issue or PR, and a click on an agent's `▸ log` tails its log.
 - It reads only the machine it runs on: in a session on a remote host, it opens there and shows that host's runs.
+- It follows a pi pane as it does a Claude one: `status.sh` names the pane from `REX_BLOCK`, which pi's shell commands inherit. It finds the `drive-spec` and `dispatch` scripts in `~/.claude-on/skills`, `~/.claude/skills`, `~/.agents/skills` or `~/.pi/agent/skills`.
 
 The Rex server reads `init.lua` on its own machine, so add the action on each machine whose Rex server should have it, and run the reload there: `rex -S <host> config reload` is refused.
 

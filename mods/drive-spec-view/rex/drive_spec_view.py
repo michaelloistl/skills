@@ -34,7 +34,8 @@ PLAN_TIMEOUT_S = 5 * 60  # a plan with no issue cache lists every issue in the r
 STALE_AGENT_S = 5 * 60
 STALE_RUN_S = 10 * 60
 HOME = os.path.expanduser('~')
-SKILL_DIRS = [os.path.join(HOME, '.claude-on', 'skills'), os.path.join(HOME, '.claude', 'skills')]
+SKILL_DIRS = [os.path.join(HOME, '.claude-on', 'skills'), os.path.join(HOME, '.claude', 'skills'),
+              os.path.join(HOME, '.agents', 'skills'), os.path.join(HOME, '.pi', 'agent', 'skills')]
 
 STEPS = ['resolve', 'guard', 'worktree', 'preview', 'explore', 'build', 'review', 'confirm', 'cleanup',
          'review-pr', 'qa-pr']

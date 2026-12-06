@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""chief-of-staff-view for Rex: the issues a Claude session works, as a tree, in a Rex split.
+"""chief-of-staff-view for Rex: the issues a Claude or pi session works, as a tree, in a Rex split.
 
-Follows one Rex block (--block, the pane it was split from), finds the Claude session running there, and
+Follows one Rex block (--block, the pane it was split from), finds the Claude or pi session running there, and
 groups that session's subagents by the issue or PR each one's description names. Each issue shows its PRs
 and, for a spec, its drive-spec run and slices, each with its GitHub state. ⏎ on a spec opens its run in
 drive-spec-view's run view, in this pane. Read-only. Reads only this machine: the session's transcript
@@ -37,6 +37,7 @@ QUIET_S = 5 * 60
 STALE_S = 60 * 60  # an agent silent this long has stopped, whatever its meta says
 GH_WORKERS = 6
 CLAUDE = os.path.expanduser('~/.claude')  # the default config folder; others are CLAUDE_CONFIG_DIRs like ~/.claude-on
+PI = os.environ.get('PI_CODING_AGENT_DIR') or os.path.expanduser('~/.pi/agent')  # pi's agent folder
 
 REF = re.compile(r'(?:#|\bPR\s*#?|\bspec\s*#?|\bissue\s*#?)(\d+)\b', re.I)
 CLOSES = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)', re.I)
@@ -56,8 +57,11 @@ def config_dirs():
     return out
 
 
-def config_of(transcript):
-    """The config folder a transcript sits in: the part before `/projects/`."""
+def config_of(transcript, pi=PI):
+    """The config folder a transcript sits in: pi's agent folder for a pi session, else the part before
+    `/projects/`."""
+    if transcript and transcript.startswith(pi.rstrip('/') + '/'):
+        return pi
     return transcript.split('/projects/')[0] if transcript and '/projects/' in transcript else CLAUDE
 
 
@@ -78,6 +82,29 @@ def session_of_pid(pid, configs=None):
         if j.get('sessionId') and j.get('cwd'):
             return j['sessionId'], j['cwd'], config
     return None
+
+
+def pi_session_of_pid(pid, pi=PI):
+    """The pi session a process runs, as (session id, cwd, session file), from `<pi>/pids/<pid>.json`, which the
+    pi extension `../pi/chief-of-staff-view.ts` writes when a session starts."""
+    try:
+        with open(os.path.join(pi, 'pids', f'{pid}.json')) as f:
+            j = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if j.get('sessionId') and j.get('cwd') and j.get('sessionFile'):
+        return j['sessionId'], j['cwd'], j['sessionFile']
+    return None
+
+
+def pi_header(transcript):
+    """A pi session file's header, `{type: session, id, cwd}`, else None: a Claude transcript has none."""
+    try:
+        with open(transcript) as f:
+            j = json.loads(f.readline())
+    except (OSError, ValueError):
+        return None
+    return j if isinstance(j, dict) and j.get('type') == 'session' and j.get('id') else None
 
 
 def cwd_of(transcript):
@@ -153,24 +180,29 @@ def question_of(text):
     return ''
 
 
-class Turns:
-    """The session's own turns, read from its transcript as it grows: one per prompt you typed, with the issue and
-    PR numbers the prompt names and its `gh` commands touch, whether it ended, and, when it ended on a question,
-    that question. Work the session does itself, with no subagent, shows through these."""
+class Tail:
+    """Reads a transcript as it grows, handing each new whole line's record to `take`; starts over on a new path."""
 
     def __init__(self):
-        self.path, self.offset, self.turns, self.cur = None, 0, [], None
+        self.path, self.offset = None, 0
+        self.reset()
 
-    def read(self, path):
+    def reset(self):
+        pass
+
+    def take(self, j):
+        pass
+
+    def feed(self, path):
         if path != self.path:
-            self.__init__()
-            self.path = path
+            self.path, self.offset = path, 0
+            self.reset()
         try:
             with open(path, 'rb') as f:
                 f.seek(self.offset)
                 data = f.read()
         except OSError:
-            return {}
+            return False
         end = data.rfind(b'\n') + 1  # whole lines only: the last may still be written
         self.offset += end
         for line in data[:end].splitlines():
@@ -178,6 +210,28 @@ class Turns:
                 self.take(json.loads(line))
             except (ValueError, AttributeError, TypeError):
                 continue
+        return True
+
+
+def pi_text(content):
+    """A pi message's text: its string content, or its text parts joined."""
+    if isinstance(content, str):
+        return content
+    return '\n'.join(c.get('text') or '' for c in content or [] if isinstance(c, dict) and c.get('type') == 'text')
+
+
+class Turns(Tail):
+    """The session's own turns, read from its transcript as it grows: one per prompt you typed, with the issue and
+    PR numbers the prompt names and its `gh` commands touch, whether it ended, and, when it ended on a question,
+    that question. Work the session does itself, with no subagent, shows through these. Reads a Claude transcript
+    or a pi session file."""
+
+    def reset(self):
+        self.turns, self.cur = [], None
+
+    def read(self, path):
+        if not self.feed(path):
+            return {}
         last = self.turns[-1] if self.turns else None
         out = {}
         for t in self.turns:
@@ -187,18 +241,52 @@ class Turns:
                                 'question': t['question'] if t is last and t['finished'] else ''}
         return out
 
+    def prompt(self, uid, text, at):
+        text = ' '.join(text.split())
+        self.cur = {'id': 'turn-' + (uid or str(len(self.turns))), 'desc': 'you: ' + text[:120],
+                    'parent': None, 'depth': 1, 'finished': False, 'started': at or 0, 'last': at or 0,
+                    'action': None, 'refs': [int(n) for n in REF.findall(text)], 'question': '', 'main': True}
+        self.turns.append(self.cur)
+
+    def tool(self, name, cmd):
+        t = self.cur
+        t['question'] = ''
+        for a, b in GH_CMD.findall(cmd):
+            n = int(a or b)
+            if n not in t['refs']:
+                t['refs'].append(n)
+        t['action'] = ('tool', f'{name} {" ".join(cmd.split())}'.strip())
+
+    def take_pi(self, j, at):
+        m = j.get('message') or {}
+        if m.get('role') == 'user':
+            self.prompt(j.get('id'), pi_text(m.get('content')), at)
+            return
+        t = self.cur
+        if not t or m.get('role') != 'assistant' or not isinstance(m.get('content'), list):
+            return
+        t['last'] = at or t['last']
+        t['finished'] = m.get('stopReason') in ('stop', 'aborted', 'error', 'length')
+        for c in m['content']:
+            if not isinstance(c, dict):
+                continue
+            if c.get('type') == 'toolCall':
+                self.tool(c.get('name'), str((c.get('arguments') or {}).get('command') or ''))
+            elif c.get('type') == 'text' and c.get('text', '').strip():
+                t['question'] = question_of(c['text'])
+        if m.get('stopReason') == 'aborted':
+            t['question'] = ''
+
     def take(self, j):
         if j.get('isSidechain'):
             return
         m = j.get('message') or {}
         at = parse_time(j.get('timestamp') or '')
+        if j.get('type') == 'message':
+            return self.take_pi(j, at)
         if j.get('type') == 'user' and isinstance(m.get('content'), str) and \
                 (j.get('origin') or {}).get('kind') == 'human' and not j.get('isMeta'):
-            text = ' '.join(m['content'].split())
-            self.cur = {'id': 'turn-' + (j.get('uuid') or str(len(self.turns))), 'desc': 'you: ' + text[:120],
-                        'parent': None, 'depth': 1, 'finished': False, 'started': at or 0, 'last': at or 0,
-                        'action': None, 'refs': [int(n) for n in REF.findall(text)], 'question': '', 'main': True}
-            self.turns.append(self.cur)
+            self.prompt(j.get('uuid'), m['content'], at)
             return
         t = self.cur
         if t and j.get('type') == 'user' and '[Request interrupted by user' in json.dumps(m.get('content')):
@@ -210,25 +298,133 @@ class Turns:
         t['finished'] = m.get('stop_reason') == 'end_turn'
         for c in m['content']:
             if c.get('type') == 'tool_use':
-                t['question'] = ''
-                cmd = str((c.get('input') or {}).get('command') or '')
-                for a, b in GH_CMD.findall(cmd):
-                    n = int(a or b)
-                    if n not in t['refs']:
-                        t['refs'].append(n)
-                t['action'] = ('tool', f'{c.get("name")} {" ".join(cmd.split())}'.strip())
+                self.tool(c.get('name'), str((c.get('input') or {}).get('command') or ''))
             elif c.get('type') == 'text' and c.get('text', '').strip():
                 t['question'] = question_of(c['text'])
 
 
+PI_LIVE = ('queued', 'running', 'pending')
+
+
+def launch_text(args):
+    """What a pi `subagent` launch asks for: a direct child's task, each parallel or chained task, a resume's
+    message, or a workflow script."""
+    parts = [args.get('task'), args.get('message'), args.get('workflowScript')]
+    for key in ('tasks', 'chain'):
+        parts += [t.get('task') for t in args.get(key) or [] if isinstance(t, dict)]
+    return '\n'.join(p for p in parts if isinstance(p, str) and p.strip())
+
+
+def first_line(text, n=120):
+    line = next((x for x in (text or '').splitlines() if x.strip()), '')
+    return ' '.join(line.split())[:n]
+
+
+def launch_desc(args, text):
+    """A pi launch's one line: a workflow's mission title or lane keys, else its task's first line."""
+    if args.get('workflowScript') or args.get('workflow'):
+        mission = args.get('mission') if isinstance(args.get('mission'), dict) else {}
+        lanes = [str(x.get('key')) for x in (args.get('preflight') or {}).get('lanes') or [] if isinstance(x, dict)]
+        named = mission.get('title') or mission.get('summary') or ', '.join(lanes)
+        return f'workflow: {first_line(named)}' if named else 'workflow'
+    return first_line(text) or args.get('agent') or ''
+
+
+def pi_step_action(step):
+    """A pi-subagents status step's last action: its current tool, else its latest finished one."""
+    if step.get('currentTool'):
+        return ('tool', f'{step["currentTool"]} {" ".join(str(step.get("currentToolArgs") or "").split())}'.strip())
+    recent = [r for r in step.get('recentTools') or [] if isinstance(r, dict)]
+    if recent:
+        return ('tool', f'{recent[-1].get("tool")} {" ".join(str(recent[-1].get("args") or "").split())}'.strip())
+    out = [x for x in step.get('recentOutput') or [] if isinstance(x, str) and x.strip()]
+    return ('text', ' '.join(out[-1].split())) if out else None
+
+
+def ms(v):
+    return v / 1000 if isinstance(v, (int, float)) and v else 0
+
+
+def pi_run_agents(call, now, read=dsv.read_json, isdir=os.path.isdir):
+    """The agents of one pi `subagent` launch: the run, and with several steps each step under it. A launch with an
+    async run reads its `status.json`; one whose run folder is gone, or whose foreground result is in, finished."""
+    args, res = call['args'], call.get('result')
+    details = (res or {}).get('details') or {}
+    aid = details.get('runId') or details.get('asyncId') or call['id']
+    text = launch_text(args)
+    desc = launch_desc(args, text) or details.get('mode') or 'subagent'
+    refs = [int(n) for n in REF.findall(desc)] or [int(n) for n in REF.findall(text)]
+    run_dir = details.get('asyncDir')
+    status = read(os.path.join(run_dir, 'status.json')) if run_dir else None
+    status = status if isinstance(status, dict) else None
+    steps = [s for s in (status or {}).get('steps') or [] if isinstance(s, dict)]
+    started = ms((status or {}).get('startedAt')) or call['at']
+    if status:
+        finished = status.get('state') not in PI_LIVE
+        last = max(ms(status.get('lastActivityAt')), ms(status.get('lastUpdate')), ms(status.get('endedAt'))) or started
+    elif res:
+        finished = res.get('error') or not (run_dir and isdir(run_dir))
+        last = res['at'] or started
+    else:
+        finished, last = False, call['at']
+    finished = bool(finished) or now - last > STALE_S
+    run = {'id': aid, 'desc': desc, 'parent': None, 'depth': 1, 'refs': refs, 'finished': finished,
+           'started': started, 'last': last, 'action': pi_step_action(steps[0]) if len(steps) == 1 else None}
+    out = {aid: run}
+    if len(steps) > 1:
+        for i, s in enumerate(steps):
+            s_started = ms(s.get('startedAt')) or started
+            s_last = max(ms(s.get('lastActivityAt')), ms(s.get('endedAt'))) or s_started
+            cid = f'{aid}/{i}'
+            out[cid] = {'id': cid, 'desc': s.get('description') or s.get('label') or s.get('workflowKey') or
+                        s.get('agent') or f'step {i + 1}', 'parent': aid, 'depth': 2,
+                        'finished': finished or s.get('status') not in PI_LIVE, 'started': s_started,
+                        'last': s_last, 'action': pi_step_action(s)}
+    return out
+
+
+class PiAgents(Tail):
+    """A pi session's subagents, from its `subagent` launches and their results in its session file, and each async
+    run's `status.json` in pi-subagents' run folder."""
+
+    def reset(self):
+        self.calls = {}
+
+    def take(self, j):
+        if j.get('type') != 'message':
+            return
+        m = j.get('message') or {}
+        at = parse_time(j.get('timestamp') or '') or 0
+        if m.get('role') == 'assistant':
+            for c in m.get('content') or []:
+                if isinstance(c, dict) and c.get('type') == 'toolCall' and c.get('name') == 'subagent':
+                    args = c.get('arguments') or {}
+                    if args.get('action') in (None, 'resume') and (args.get('action') or launch_text(args)
+                                                                    or args.get('agent') or args.get('workflow')):
+                        self.calls[c.get('id')] = {'id': c.get('id'), 'args': args, 'at': at, 'result': None}
+        elif m.get('role') == 'toolResult' and m.get('toolCallId') in self.calls:
+            self.calls[m['toolCallId']]['result'] = {'details': m.get('details') or {}, 'at': at,
+                                                     'error': bool(m.get('isError'))}
+
+    def read(self, path, now):
+        if not self.feed(path):
+            return {}
+        out = {}
+        for call in self.calls.values():
+            out.update(pi_run_agents(call, now))
+        return out
+
+
 def refs_of(agent, agents):
     """The issue and PR numbers an agent's description names, else its nearest parent's. A turn of the session's
-    own carries its numbers."""
+    own, and a pi run, carries its numbers."""
     if 'refs' in agent:
         return agent['refs']
     seen = set()
     while agent and agent['id'] not in seen:
         seen.add(agent['id'])
+        if 'refs' in agent:
+            return agent['refs']
         nums = [int(n) for n in REF.findall(agent['desc'])]
         if nums:
             return nums
@@ -573,12 +769,16 @@ class App:
     def __init__(self, block, session, transcript):
         self.block, self.rex_session = block, session
         self.transcript, self.session_id, self.cwd = transcript, None, os.getcwd()
+        self.pi = False
         if transcript:
-            self.session_id = os.path.basename(transcript)[:-len('.jsonl')]
+            head = pi_header(transcript)
+            self.pi = bool(head)
+            self.session_id = head['id'] if head else os.path.basename(transcript)[:-len('.jsonl')]
             self.cwd = cwd_of(transcript) or self.cwd
         self.common, self.repo = '', None
         self.lock = threading.Lock()
         self.turns = Turns()  # the session's own turns, read as its transcript grows
+        self.pi_agents = PiAgents()  # a pi session's subagents, read as its session file grows
         self.wake_r, self.wake_w = os.pipe()
         self.items, self.gh, self.runs = [], {}, {}
         self.gh_loading = False
@@ -597,7 +797,7 @@ class App:
         self.wake()
 
     def follow(self):
-        """The Claude session in the followed pane, through its foreground process."""
+        """The Claude or pi session in the followed pane, through its foreground process."""
         if not self.block:
             return
         try:
@@ -606,17 +806,19 @@ class App:
         except (RuntimeError, ValueError) as err:
             self.lost = f'lost the followed pane: {err}'
             return
-        fg = process.get('foreground') or {}
-        found = session_of_pid(fg.get('pid')) if fg.get('pid') else None
+        pid = (process.get('foreground') or {}).get('pid')
+        found, pi = (session_of_pid(pid), False) if pid else (None, False)
+        if pid and not found:
+            found, pi = pi_session_of_pid(pid), True
         if not found:
-            self.lost = 'no Claude session in the followed pane'
+            self.lost = 'no Claude or pi session in the followed pane'
             return
-        sid, cwd, config = found
+        sid, cwd, where = found
         self.lost = ''
         if sid != self.session_id:
             with self.lock:
-                self.session_id, self.cwd = sid, cwd
-                self.transcript = transcript_of(sid, cwd, config)
+                self.session_id, self.cwd, self.pi = sid, cwd, pi
+                self.transcript = where if pi else transcript_of(sid, cwd, where)
                 self.common, self.repo, self.selected, self.scroll = '', None, FIRST, 0
 
     def fetch_gh(self, nums):
@@ -665,7 +867,10 @@ class App:
     def tick(self):
         now = time.time()
         transcript = self.transcript
-        agents = read_agents(transcript) if transcript and os.path.exists(transcript) else {}
+        if self.pi:
+            agents = self.pi_agents.read(transcript, now) if transcript else {}
+        else:
+            agents = read_agents(transcript) if transcript and os.path.exists(transcript) else {}
         if transcript:
             agents.update(self.turns.read(transcript))
         if not self.common:
@@ -774,7 +979,8 @@ class App:
         if self.lost:
             return self.lost
         where = os.path.basename(self.cwd)
-        return f'{where} · session {self.session_id[:8]}' if self.session_id else f'{where} · no session'
+        kind = 'pi session' if self.pi else 'session'
+        return f'{where} · {kind} {self.session_id[:8]}' if self.session_id else f'{where} · no session'
 
     def collapse_done(self):
         """Close the open card once its item moves to DONE: its work is over."""
@@ -884,8 +1090,8 @@ class App:
 
 
 def main():
-    ap = argparse.ArgumentParser(description='The issues a Claude session works, for a Rex pane.')
-    ap.add_argument('--block', help='the Rex block whose Claude session to follow')
+    ap = argparse.ArgumentParser(description='The issues a Claude or pi session works, for a Rex pane.')
+    ap.add_argument('--block', help='the Rex block whose Claude or pi session to follow')
     ap.add_argument('--session', help="the block's Rex session, when it isn't this one")
     ap.add_argument('--transcript', help="a session's transcript (.jsonl) to show, in place of following a block")
     args = ap.parse_args()
