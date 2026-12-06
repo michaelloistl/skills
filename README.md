@@ -1,6 +1,6 @@
 # Skills
 
-Personal Claude Code skills.
+Personal Claude Code skills, and the pi extensions that let pi run them.
 
 ## Install
 
@@ -21,4 +21,5 @@ skills/
 └── wip/           # Drafts
 hooks/             # Claude Code hooks, see hooks/README.md
 mods/              # Claude Code mods, loaded via CLAUDE_CODE_PLUGIN_DIRS in settings.json `env`, and their Rex panes
+pi/                # pi extensions, loaded via `extensions` in ~/.pi/agent/settings.json
 ```
