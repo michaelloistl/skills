@@ -40,6 +40,8 @@ CLAUDE = os.path.expanduser('~/.claude')  # the default config folder; others ar
 PI = os.environ.get('PI_CODING_AGENT_DIR') or os.path.expanduser('~/.pi/agent')  # pi's agent folder
 
 REF = re.compile(r'(?:#|\bPR\s*#?|\bspec\s*#?|\bissue\s*#?)(\d+)\b', re.I)
+LINEAR_KEY = re.compile(r'\b([A-Z][A-Z0-9]{1,9}-\d+)\b')  # a Linear issue's key, like FOL-1428
+LINEAR_S = 10 * 60  # a key with no synced GitHub issue yet is looked up again after this
 CLOSES = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)', re.I)
 ACTIVE = ('running', 'waiting')
 
@@ -415,21 +417,35 @@ class PiAgents(Tail):
         return out
 
 
-def refs_of(agent, agents):
+def refs_of(agent, agents, linear=None):
     """The issue and PR numbers an agent's description names, else its nearest parent's. A turn of the session's
-    own, and a pi run, carries its numbers."""
-    if 'refs' in agent:
-        return agent['refs']
+    own, and a pi run, carries its numbers. A Linear key (`FOL-1428`) counts as the GitHub issue it's synced with,
+    once `linear` maps it."""
+    def named(a):
+        nums = list(a['refs']) if 'refs' in a else [int(n) for n in REF.findall(a['desc'])]
+        for k in LINEAR_KEY.findall(a.get('desc') or ''):
+            n = (linear or {}).get(k)
+            if n and n not in nums:
+                nums.append(n)
+        return nums
     seen = set()
     while agent and agent['id'] not in seen:
         seen.add(agent['id'])
-        if 'refs' in agent:
-            return agent['refs']
-        nums = [int(n) for n in REF.findall(agent['desc'])]
-        if nums:
+        nums = named(agent)
+        if nums or 'refs' in agent:
             return nums
         agent = agents.get(agent['parent'])
     return []
+
+
+def linear_keys(agents):
+    """Every Linear key the agents' descriptions name."""
+    return {k for a in agents.values() for k in LINEAR_KEY.findall(a.get('desc') or '')}
+
+
+def linear_due(entry, now):
+    """Whether to look up a Linear key's GitHub issue: once found never again; not found, every 10 minutes."""
+    return not entry or (not entry.get('n') and now - entry['at'] > LINEAR_S)
 
 
 def parse_gh(j, subs=(), pull=None):
@@ -446,6 +462,27 @@ def parse_gh(j, subs=(), pull=None):
             'url': j.get('html_url'), 'conflict': (pull or {}).get('mergeable_state') == 'dirty'}
 
 
+def find_linear(repo, key):
+    """The GitHub issue a Linear issue is synced with: the one whose `linear[bot]` link-back comment names `key`.
+    None when there's none, False when gh fails."""
+    try:
+        found = json.loads(dsv.run(['gh', 'api', '-X', 'GET', 'search/issues', '-f',
+                                    f'q=repo:{repo} "{key}" is:issue in:comments'], timeout=30))
+        for item in (found.get('items') or [])[:5]:
+            comments = json.loads(dsv.run(['gh', 'api', f'repos/{repo}/issues/{item["number"]}/comments'],
+                                          timeout=30))
+            for c in comments:
+                body = c.get('body') or ''
+                if (c.get('user') or {}).get('login') == 'linear[bot]' and f'/{key}/' in body:
+                    m = re.search(r'href="([^"]*/' + re.escape(key) + r'/[^"]*)"', body)
+                    if m:
+                        LINEAR_URLS[key] = m.group(1)
+                    return item['number']
+        return None
+    except (RuntimeError, ValueError, KeyError, AttributeError):
+        return False
+
+
 def gh_due(entry, now):
     """Whether to read an issue or PR again: never once merged or closed, else every minute, or 10 after a failure."""
     if not entry:
@@ -456,7 +493,7 @@ def gh_due(entry, now):
     return now - entry['at'] > (GH_RETRY_S if entry.get('failed') else GH_S)
 
 
-def build_items(agents, gh, runs, session_id, now):
+def build_items(agents, gh, runs, session_id, now, linear=None):
     """One item per issue the session's agents name, newest activity first.
 
     A PR whose body closes an issue joins that issue. Agents naming no number go to one `other` item. An item's
@@ -466,7 +503,7 @@ def build_items(agents, gh, runs, session_id, now):
     home = {n: g['closes'][0] for n, g in gh.items() if g and g['kind'] == 'pr' and g['closes']}
     items = {}
     for a in agents.values():
-        nums = refs_of(a, agents)
+        nums = refs_of(a, agents, linear)
         key = home.get(nums[0], nums[0]) if nums else 'other'
         it = items.setdefault(key, {'key': key, 'agents': [], 'refs': set()})
         it['agents'].append(a)
@@ -509,7 +546,8 @@ def build_items(agents, gh, runs, session_id, now):
             phase, ask = 'done', ''
         last = max([a['last'] for a in it['agents']] + [parse_time((run or {}).get('updated_at') or '') or 0])
         out.append({'key': key, 'gh': g, 'prs': prs, 'run': run, 'agents': agents_sorted, 'running': running,
-                    'phase': phase, 'ask': ask, 'waits_on': waits_on, 'last': last, 'first': started})
+                    'phase': phase, 'ask': ask, 'waits_on': waits_on, 'last': last, 'first': started,
+                    'linear': next((k for k, n in sorted((linear or {}).items()) if n == key), None)})
     return sorted(out, key=lambda i: -i['last'])
 
 
@@ -575,6 +613,8 @@ def tag(segs, hit):
 
 
 NUM = re.compile(r'#(\d+)')
+LINKABLE = re.compile(r'#(\d+)|\b([A-Z][A-Z0-9]{1,9}-\d+)\b')
+LINEAR_URLS = {}  # Linear key: its issue's page, from the link-back comment, filled as keys are found
 
 
 def issue_url(n, repo, gh=None):
@@ -584,13 +624,15 @@ def issue_url(n, repo, gh=None):
 
 
 def linked(text, repo, gh=None, **style):
-    """`text` as segments in `style`, each `#n` in it a terminal hyperlink (OSC 8): the terminal underlines it on
+    """`text` as segments in `style`, each `#n`, and each Linear key with a known issue, in it a terminal hyperlink (OSC 8): the terminal underlines it on
     hover and opens it on cmd+click, and a plain click acts on the row it sits in."""
     out, at = [], 0
-    for m in NUM.finditer(text):
+    for m in LINKABLE.finditer(text):
+        url = issue_url(int(m.group(1)), repo, gh) if m.group(1) else LINEAR_URLS.get(m.group(2))
+        if m.group(2) and not url:
+            continue  # a key not known as a Linear issue stays text
         if m.start() > at:
             out.append(Seg(text[at:m.start()], **style))
-        url = issue_url(int(m.group(1)), repo, gh)
         out.append(Seg(m.group(0), **{**style, 'fg': 'suggestion', 'flex': False}, link=url))
         at = m.end()
     if at < len(text):
@@ -659,6 +701,8 @@ def item_card(it, width, now, selected, reading, repo=None, gh=None):
     else:
         title += ([Seg(kind, fg='subtle', bold=True), Seg(' ')] if kind else []) + \
             [number(it['key'], repo, gh, fg=color, bold=True), Seg(' ')]
+        if it.get('linear'):  # the Linear issue it's synced with
+            title += [Seg(it['linear'], fg='subtle', bold=True, link=LINEAR_URLS.get(it['linear'])), Seg(' ')]
         title.append(state_chip('issue', g['state']) if g else Seg('reading…' if reading else 'not read', dim=True))
     if pr:  # the PR the item waits on, else its latest
         title += [Seg(' · ', fg='subtle'), Seg('PR ', fg='subtle', bold=True),
@@ -781,6 +825,7 @@ class App:
         self.pi_agents = PiAgents()  # a pi session's subagents, read as its session file grows
         self.wake_r, self.wake_w = os.pipe()
         self.items, self.gh, self.runs = [], {}, {}
+        self.linear = {}  # Linear key: {'n': its synced GitHub issue or None, 'at'}
         self.gh_loading = False
         # selected: an item's key, None while every card is collapsed, FIRST until the first draw picks the top one
         self.selected, self.scroll, self.follow_selection = FIRST, 0, False
@@ -821,9 +866,10 @@ class App:
                 self.transcript = where if pi else transcript_of(sid, cwd, where)
                 self.common, self.repo, self.selected, self.scroll = '', None, FIRST, 0
 
-    def fetch_gh(self, nums):
-        """Reads each due number's issue or PR, and a PR's closed issue, with gh; off the tick thread."""
-        if self.gh_loading or not nums:
+    def fetch_gh(self, nums, keys=()):
+        """Reads each due number's issue or PR, and a PR's closed issue, with gh; off the tick thread. First it
+        finds the GitHub issue each due Linear key is synced with."""
+        if self.gh_loading or not (nums or keys):
             return
         self.gh_loading = True
 
@@ -833,6 +879,14 @@ class App:
                     self.repo = dsv.run(['gh', 'repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'],
                                         cwd=self.cwd, timeout=30).strip()
                 todo = list(nums)
+                if keys:
+                    with ThreadPoolExecutor(GH_WORKERS) as pool:
+                        found = list(pool.map(lambda k: find_linear(self.repo, k), keys))
+                    with self.lock:
+                        for k, n in zip(keys, found):
+                            if n is not False:  # False: the search failed; look again next tick
+                                self.linear[k] = {'n': n, 'at': time.time()}
+                        todo += [n for n in found if n and n not in todo and gh_due(self.gh.get(n), time.time())]
                 while todo:  # a round of parallel reads, then the issues those PRs close
                     with ThreadPoolExecutor(GH_WORKERS) as pool:
                         got = list(pool.map(self.read_gh, todo))
@@ -878,11 +932,13 @@ class App:
         runs = read_runs(self.common) if self.common else {}
         with self.lock:
             gh = {n: e['gh'] for n, e in self.gh.items() if e['gh']}
-            self.items = order(build_items(agents, gh, runs, self.session_id, now))
+            linear = {k: e['n'] for k, e in self.linear.items() if e.get('n')}
+            self.items = order(build_items(agents, gh, runs, self.session_id, now, linear))
             self.runs = runs
-            nums = {n for a in agents.values() for n in refs_of(a, agents)}
+            nums = {n for a in agents.values() for n in refs_of(a, agents, linear)}
             due = [n for n in sorted(nums) if gh_due(self.gh.get(n), now)]
-        self.fetch_gh(due)
+            keys = [k for k in sorted(linear_keys(agents)) if linear_due(self.linear.get(k), now)]
+        self.fetch_gh(due, keys)
         view = self.run_view
         if view:
             view.tick()

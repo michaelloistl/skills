@@ -117,6 +117,46 @@ class GroupTest(unittest.TestCase):
         self.assertEqual([p['n'] for p in items[576]['prs']], [596])
         self.assertEqual(items['other']['phase'], 'done')
 
+    def test_a_linear_key_counts_as_its_synced_github_issue(self):
+        agents = [agent('a', 'Implement FOL-2268 answer panel kinds'), agent('b', 'Look at ADR-0031')]
+        self.assertEqual(v.linear_keys({x['id']: x for x in agents}), {'FOL-2268', 'ADR-0031'})
+        items = {i['key']: i for i in v.build_items({x['id']: x for x in agents}, {4513: gh(4513)}, {}, 'me', NOW,
+                                                    {'FOL-2268': 4513})}
+        self.assertEqual(set(items), {4513, 'other'})
+        self.assertEqual(items[4513]['linear'], 'FOL-2268')
+        text = '\n'.join(plain(l) for l in v.render(v.order(list(items.values())), 100, NOW, None, 'h')[0])
+        self.assertIn('ISSUE #4513 FOL-2268  open', text)
+        self.assertTrue(v.linear_due(None, NOW))
+        self.assertFalse(v.linear_due({'n': 4513, 'at': 0}, NOW))
+        self.assertFalse(v.linear_due({'n': None, 'at': NOW - 60}, NOW))
+        self.assertTrue(v.linear_due({'n': None, 'at': NOW - v.LINEAR_S - 1}, NOW))
+
+    def test_a_linear_keys_issue_is_the_one_its_bot_comment_links_back_from(self):
+        calls = []
+
+        def run(cmd, **_):
+            calls.append(cmd)
+            if 'search/issues' in cmd:
+                return json.dumps({'items': [{'number': 9}, {'number': 2724}]})
+            n = cmd[-1].split('/')[-2]
+            body = '<a href="https://linear.app/x/issue/FOL-1428/t">FOL-1428</a>' if n == '2724' else \
+                '<a href="https://linear.app/x/issue/FOL-14280/t">FOL-14280</a>'
+            return json.dumps([{'user': {'login': 'linear[bot]'}, 'body': body}])
+        old, v.dsv.run = v.dsv.run, run
+        try:
+            self.assertEqual(v.find_linear('o/r', 'FOL-1428'), 2724)
+            self.assertEqual(v.LINEAR_URLS['FOL-1428'], 'https://linear.app/x/issue/FOL-1428/t')
+            segs = v.linked('Implement FOL-1428 and ADR-0031 for #5', 'o/r')
+            self.assertEqual([(x.text, x.link) for x in segs if x.link],
+                             [('FOL-1428', 'https://linear.app/x/issue/FOL-1428/t'),
+                              ('#5', 'https://github.com/o/r/issues/5')])
+            self.assertEqual(''.join(x.text for x in segs), 'Implement FOL-1428 and ADR-0031 for #5')
+            self.assertIn('q=repo:o/r "FOL-1428" is:issue in:comments', calls[0])
+            v.dsv.run = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('rate limited'))
+            self.assertIs(v.find_linear('o/r', 'FOL-1428'), False)
+        finally:
+            v.dsv.run = old
+
     def test_phases(self):
         items = self.items([agent('a', 'Fix #1', finished=False), agent('b', 'Fix #2'), agent('c', 'Fix #3'),
                             agent('d', 'Fix #4'), agent('e', 'PR #5')],
