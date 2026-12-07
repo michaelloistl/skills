@@ -131,6 +131,22 @@ class GroupTest(unittest.TestCase):
         self.assertFalse(v.linear_due({'n': None, 'at': NOW - 60}, NOW))
         self.assertTrue(v.linear_due({'n': None, 'at': NOW - v.LINEAR_S - 1}, NOW))
 
+    def test_a_pr_naming_a_linear_key_joins_its_issue_and_a_merge_asks_to_close_it(self):
+        pr = v.parse_gh({'number': 4538, 'title': 'Leave out a time row', 'state': 'closed',
+                         'body': '## Summary\n\nFOL-2272. A time row, see FOL-2272 and FOL-9',
+                         'pull_request': {'merged_at': iso(NOW)}})
+        self.assertEqual(pr['linear'], ['FOL-2272', 'FOL-9'])
+        agents = {'a': agent('a', 'PR #4538 Q59 wording'), 'b': agent('b', 'Check #4538 beside #4542', 'a')}
+        items = {i['key']: i for i in v.build_items(agents, {4538: pr, 4530: gh(4530), 4542: gh(4542, 'pr', 'merged')},
+                                                    {}, 'me', NOW,
+                                                    {'FOL-2272': 4530})}
+        self.assertEqual(set(items), {4530})
+        self.assertEqual([p['n'] for p in items[4530]['prs']], [4542, 4538])  # its own PR last: the card's PR
+        self.assertEqual((items[4530]['phase'], items[4530]['ask']),
+                         ('yours', 'PR #4538 merged: check it, then close the issue'))
+        text = '\n'.join(plain(l) for l in v.render(v.order(list(items.values())), 100, NOW, None, 'h')[0])
+        self.assertIn('ISSUE #4530 FOL-2272  open  · PR #4538  merged', text)
+
     def test_a_linear_keys_issue_is_the_one_its_bot_comment_links_back_from(self):
         calls = []
 

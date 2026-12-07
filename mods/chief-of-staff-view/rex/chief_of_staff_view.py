@@ -450,7 +450,7 @@ def linear_due(entry, now):
 
 def parse_gh(j, subs=(), pull=None):
     """An issue or PR from `gh api repos/<repo>/issues/<n>`: kind, state (open, draft, merged, closed), the issues
-    a PR's body closes, and an issue's sub-issues. `pull`, an open PR's `…/pulls/<n>`, says whether it conflicts
+    a PR's body closes, the Linear keys its title and body name, and an issue's sub-issues. `pull`, an open PR's `…/pulls/<n>`, says whether it conflicts
     with its base."""
     pr = j.get('pull_request')
     state = 'merged' if pr and pr.get('merged_at') else j.get('state') or '?'
@@ -458,6 +458,8 @@ def parse_gh(j, subs=(), pull=None):
         state = 'draft'
     return {'n': j['number'], 'title': j.get('title') or '', 'kind': 'pr' if pr else 'issue', 'state': state,
             'closes': [int(x) for x in CLOSES.findall(j.get('body') or '')] if pr else [],
+            'linear': list(dict.fromkeys(LINEAR_KEY.findall(f"{j.get('title') or ''}\n{j.get('body') or ''}")))
+            if pr else [],
             'subs': [{'n': x['number'], 'state': x.get('state') or '?', 'title': x.get('title') or ''} for x in subs],
             'url': j.get('html_url'), 'conflict': (pull or {}).get('mergeable_state') == 'dirty'}
 
@@ -493,14 +495,28 @@ def gh_due(entry, now):
     return now - entry['at'] > (GH_RETRY_S if entry.get('failed') else GH_S)
 
 
+def pr_homes(gh, linear=None):
+    """Each PR's issue: the first its body closes, else the GitHub issue synced with the first Linear key its title
+    or body names (on-vantage's PRs name the key, `FOL-2272.`, and leave closing to a person)."""
+    out = {}
+    for n, g in gh.items():
+        if not g or g['kind'] != 'pr':
+            continue
+        home = g['closes'][0] if g['closes'] else \
+            next(((linear or {}).get(k) for k in g.get('linear', []) if (linear or {}).get(k)), None)
+        if home and home != n:
+            out[n] = home
+    return out
+
+
 def build_items(agents, gh, runs, session_id, now, linear=None):
     """One item per issue the session's agents name, newest activity first.
 
-    A PR whose body closes an issue joins that issue. Agents naming no number go to one `other` item. An item's
+    A PR whose body closes an issue, or names its Linear key, joins that issue. Agents naming no number go to one `other` item. An item's
     `phase` is `working` while an agent or its drive-spec run runs, `yours` while it waits on the user (a run's
     question, an open PR, or an open issue nothing works on), else `done`.
     """
-    home = {n: g['closes'][0] for n, g in gh.items() if g and g['kind'] == 'pr' and g['closes']}
+    home = pr_homes(gh, linear)
     items = {}
     for a in agents.values():
         nums = refs_of(a, agents, linear)
@@ -511,8 +527,9 @@ def build_items(agents, gh, runs, session_id, now, linear=None):
     out = []
     for key, it in items.items():
         g = gh.get(key) if key != 'other' else None
-        prs = [gh[n] for n in sorted(it['refs'] | {n for n, k in home.items() if k == key})
-               if gh.get(n) and gh[n]['kind'] == 'pr' and n != key]
+        own = {n for n, k in home.items() if k == key}  # the PRs that close it or name its Linear key
+        prs = [gh[n] for n in sorted(it['refs'] | own) if gh.get(n) and gh[n]['kind'] == 'pr' and n != key]
+        prs.sort(key=lambda p: (p['n'] in own, p['n']))  # its own PRs last, so the card shows the latest of them
         started = min(a['started'] for a in it['agents'])
         run = runs.get(key) if key != 'other' else None
         if run and run.get('session_id') != session_id and \
@@ -521,7 +538,7 @@ def build_items(agents, gh, runs, session_id, now, linear=None):
         agents_sorted = sorted(it['agents'], key=lambda a: a['started'])
         running = [a for a in agents_sorted if not a['finished']]
         run_live = bool(run) and run.get('state') in ACTIVE
-        open_prs = [p for p in prs if p['state'] in ('open', 'draft')]
+        open_prs = sorted((p for p in prs if p['state'] in ('open', 'draft')), key=lambda p: p['n'] not in own)
         waits_on = None
         asks = [a['question'] for a in it['agents'] if a.get('question')]
         if run and run.get('state') == 'waiting' and run.get('question'):
@@ -537,6 +554,9 @@ def build_items(agents, gh, runs, session_id, now, linear=None):
             phase, ask = 'yours', f'PR #{p["n"]} {p["state"]}: ' + \
                 ('resolve its merge conflicts' if p.get('conflict') else 'review and merge')
             waits_on = open_prs[0]
+        elif g and g['kind'] == 'issue' and g['state'] == 'open' and any(p['state'] == 'merged' for p in prs):
+            p = next(p for p in reversed(prs) if p['state'] == 'merged')
+            phase, ask = 'yours', f'PR #{p["n"]} merged: check it, then close the issue'
         elif g and g['state'] in ('open', 'draft'):
             phase, ask = 'yours', 'PR conflicts with its base: resolve its merge conflicts' if g.get('conflict') else \
                 f'{"PR" if g["kind"] == "pr" else "issue"} open, nothing working on it'
@@ -936,8 +956,11 @@ class App:
             self.items = order(build_items(agents, gh, runs, self.session_id, now, linear))
             self.runs = runs
             nums = {n for a in agents.values() for n in refs_of(a, agents, linear)}
+            nums |= {h for n, h in pr_homes(gh, linear).items() if n in nums}
             due = [n for n in sorted(nums) if gh_due(self.gh.get(n), now)]
-            keys = [k for k in sorted(linear_keys(agents)) if linear_due(self.linear.get(k), now)]
+            keys = linear_keys(agents) | {k for n, g in gh.items() if n in nums and g['kind'] == 'pr'
+                                          for k in g.get('linear', [])}
+            keys = [k for k in sorted(keys) if linear_due(self.linear.get(k), now)]
         self.fetch_gh(due, keys)
         view = self.run_view
         if view:
