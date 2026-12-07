@@ -26,7 +26,9 @@ BLOCKER_BARE = re.compile(rf"^\s*({REFS})\s*[.,;]?\s*$")
 BLOCKED_BY_LINE = re.compile(rf"^\s*(?:\*\*|__)?blocked by(?:\*\*|__)?:(?:\*\*|__)?\s*({REFS})", re.I)
 MARKER = "<!-- implement-spec -->"
 PR_FIELDS = ".[] | {number, head: .head.ref, sha: .head.sha, url: .html_url, merged_at}"
-VERIFY_LOCK = os.environ.get("DRIVE_SPEC_VERIFY_LOCK", "/tmp/drive-spec-verify.lock")
+VERIFY_LOCK = os.environ.get("DRIVE_SPEC_VERIFY_LOCK")
+# Handed to a gate that takes the lock itself: it budgets the whole host, so its runs outside drive-spec share it.
+GATE_VERIFY_LOCK = VERIFY_LOCK or "/tmp/drive-spec-verify.lock"
 VERIFY_TIMEOUT_MINUTES = 60
 TIMED_OUT = 124
 VERIFY_SKILL = ".claude/skills/verify/SKILL.md"
@@ -604,9 +606,11 @@ class Heartbeat:
             subprocess.run([str(script), self.spec, "--touch"], cwd=self.run.repo_dir, timeout=60)
 
 
-def verify_lock(head, wt, heartbeat, log):
-    """The host-wide gate lock, one gate at a time; says who holds it before waiting, and in the gate's log."""
-    lock = open(VERIFY_LOCK, "a+")
+def verify_lock(run, head, wt, heartbeat, log):
+    """The repo's gate lock, one gate at a time per repo; says who holds it before waiting, and in the gate's log."""
+    path = Path(VERIFY_LOCK) if VERIFY_LOCK else run.common / "drive-spec" / "verify.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(path, "a+")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -650,7 +654,7 @@ def stop_group(proc):
 def run_gate(gate, wt, out, minutes, heartbeat, started=lambda pgid: None):
     """Run the gate in a process group of its own, stopped whole when it overruns or this script is killed."""
     proc = subprocess.Popen(["sh", "-c", gate], cwd=wt, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
-                            env=dict(os.environ, DRIVE_SPEC_VERIFY_LOCK=VERIFY_LOCK))
+                            env=dict(os.environ, DRIVE_SPEC_VERIFY_LOCK=GATE_VERIFY_LOCK))
     started(proc.pid)
 
     def killed(signum, _frame):
@@ -784,7 +788,7 @@ def run_claimed(run, wt, head, gate):
         logs = run.notes / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         log = logs / f"{head}.log"
-        lock = None if load_config(Path(wt)).get("gateLocks") else verify_lock(head, wt, heartbeat, log)
+        lock = None if load_config(Path(wt)).get("gateLocks") else verify_lock(run, head, wt, heartbeat, log)
         try:
             if green(run, head, gate) or red(run, head, gate):
                 return

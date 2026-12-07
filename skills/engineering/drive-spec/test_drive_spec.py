@@ -808,6 +808,31 @@ class Verify(Cli):
         self.assertEqual(out.returncode, 0, out.stdout)
         self.assertRegex(out.stdout, r"^green ")
 
+    def test_without_an_override_the_verify_lock_is_the_repos_own(self):
+        del self.env["DRIVE_SPEC_VERIFY_LOCK"]
+        (self.repo / ".git" / "drive-spec").mkdir(exist_ok=True)
+        lock = open(self.repo / ".git" / "drive-spec" / "verify.lock", "a+")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock.write("pid 1 verifying abc in /elsewhere\n")
+        lock.flush()
+        proc = subprocess.Popen([str(SCRIPT), "verify", "10", str(self.wt)], cwd=self.repo, env=self.env,
+                                stdout=subprocess.PIPE, text=True)
+        self.assertEqual(proc.stdout.readline(), "waiting for the verify lock, held by pid 1 verifying abc in /elsewhere\n")
+        lock.close()
+        with proc.stdout:
+            self.assertRegex(proc.stdout.read(), r"^green ")
+        self.assertEqual(proc.wait(timeout=15), 0)
+
+    def test_without_an_override_a_gate_that_locks_is_told_the_host_wide_path(self):
+        del self.env["DRIVE_SPEC_VERIFY_LOCK"]
+        (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps(
+            {"verify": 'test "$DRIVE_SPEC_VERIFY_LOCK" = /tmp/drive-spec-verify.lock'}))
+        (self.wt / ".claude").mkdir()
+        (self.wt / ".claude" / "drive-spec.json").write_text(json.dumps({"gateLocks": True}))
+        out = self.run_ds("verify", "10", str(self.wt))
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertRegex(out.stdout, r"^green ")
+
     def test_gate_locks_in_the_main_checkout_alone_still_takes_the_lock(self):
         (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps({"verify": GATE, "gateLocks": True}))
         lock = open(self.tmp / "verify.lock", "a+")
