@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { duration, exitMessage, type Job, startedMessage, startJob, stopJob } from "./jobs.ts";
 
@@ -40,6 +40,16 @@ function text(t: string) {
 export default function (pi: ExtensionAPI) {
 	const reg = registry();
 	let session = "";
+	let ui: ExtensionContext["ui"] | undefined;
+
+	const showRunning = () => {
+		const running = [...reg.jobs.values()].filter((e) => e.session === session && e.job.endedAt === undefined).length;
+		try {
+			ui?.setStatus("bg-bash", running ? ui.theme.fg("dim", `${running} bg`) : undefined);
+		} catch {
+			ui = undefined;
+		}
+	};
 
 	const notify = (content: string, job: Job) =>
 		pi.sendMessage(
@@ -50,6 +60,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		session = ctx.sessionManager.getSessionFile() ?? `ephemeral-${process.pid}`;
 		reg.notifiers.set(session, notify);
+		ui = ctx.hasUI ? ctx.ui : undefined;
+		showRunning();
 		const queued = reg.pending.get(session) ?? [];
 		reg.pending.delete(session);
 		for (const q of queued) deliver(reg, session, q.text, q.job);
@@ -57,6 +69,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", (event) => {
 		if (reg.notifiers.get(session) === notify) reg.notifiers.delete(session);
+		ui = undefined;
 		if (event.reason !== "quit") return;
 		for (const [id, e] of reg.jobs) {
 			if (e.session === session && e.job.endedAt === undefined) stopJob(e.job);
@@ -96,9 +109,13 @@ export default function (pi: ExtensionAPI) {
 				cwd: ctx.cwd,
 				env,
 				dir: path.join(os.tmpdir(), "pi-bg-bash", sid),
-				onExit: (j) => deliver(reg, owner, exitMessage(j), j),
+				onExit: (j) => {
+					deliver(reg, owner, exitMessage(j), j);
+					showRunning();
+				},
 			});
 			reg.jobs.set(id, { job, session: owner });
+			showRunning();
 			return text(startedMessage(job));
 		},
 	});
