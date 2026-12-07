@@ -514,7 +514,8 @@ def build_items(agents, gh, runs, session_id, now, linear=None):
 
     A PR whose body closes an issue, or names its Linear key, joins that issue. Agents naming no number go to one `other` item. An item's
     `phase` is `working` while an agent or its drive-spec run runs, `yours` while it waits on the user (a run's
-    question, an open PR, or an open issue nothing works on), else `done`.
+    question, an open PR, or an open issue nothing works on), `close` while its issue is open after its own PR merged,
+    else `done`.
     """
     home = pr_homes(gh, linear)
     items = {}
@@ -554,9 +555,12 @@ def build_items(agents, gh, runs, session_id, now, linear=None):
             phase, ask = 'yours', f'PR #{p["n"]} {p["state"]}: ' + \
                 ('resolve its merge conflicts' if p.get('conflict') else 'review and merge')
             waits_on = open_prs[0]
-        elif g and g['kind'] == 'issue' and g['state'] == 'open' and any(p['state'] == 'merged' for p in prs):
-            p = next(p for p in reversed(prs) if p['state'] == 'merged')
-            phase, ask = 'yours', f'PR #{p["n"]} merged: check it, then close the issue'
+        elif g and g['kind'] == 'issue' and g['state'] == 'open' and \
+                any(p['state'] == 'merged' and p['n'] in own for p in prs):
+            p = next(p for p in reversed(prs) if p['state'] == 'merged' and p['n'] in own)
+            lin = next((k for k, n in sorted((linear or {}).items()) if n == key), None)
+            phase, ask = 'close', f'PR #{p["n"]} merged: check {lin}, then close it in Linear' if lin else \
+                f'PR #{p["n"]} merged but #{key} is still open: check it, then close it'
         elif g and g['state'] in ('open', 'draft'):
             phase, ask = 'yours', 'PR conflicts with its base: resolve its merge conflicts' if g.get('conflict') else \
                 f'{"PR" if g["kind"] == "pr" else "issue"} open, nothing working on it'
@@ -584,7 +588,8 @@ def read_runs(common_dir):
 # ── look ────────────────────────────────────────────────────────────────────
 
 # Each phase: its section title, glyph and colour, in the order the sections stand.
-PHASES = {'working': ('WORKING', '●', 'success'), 'yours': ('YOUR MOVE', '▲', 'warning'), 'done': ('DONE', '✓', 'done')}
+PHASES = {'working': ('WORKING', '●', 'success'), 'yours': ('YOUR MOVE', '▲', 'warning'),
+          'close': ('TO CLOSE', '◆', 'merged'), 'done': ('DONE', '✓', 'done')}
 STATE_BG = {'open': 'success', 'draft': 'inactive', 'merged': 'merged'}
 FIRST = object()  # App.selected before the first draw
 LABEL_W = 10  # the structure block's label column: `⚙ run`, `PR`, `slices`
@@ -793,7 +798,8 @@ def render(items, width, now, selected, header, reading=False, repo=None, gh=Non
     counts = {p: sum(i['phase'] == p for i in items) for p in PHASES}
     lines = [fit([Seg(' ✱ ', fg='claude', bold=True), Seg('chief of staff', fg='claude', bold=True),
                   Seg(f'  {header}', dim=True, flex=True), Seg('', fill=True)] +
-                 [Seg(f'{g} {counts[p]}  ', fg=c, bold=True) for p, (_, g, c) in PHASES.items()], width)]
+                 [Seg(f'{g} {counts[p]}  ', fg=c, bold=True) for p, (_, g, c) in PHASES.items()
+                  if counts[p] or p != 'close'], width)]
     limits = usage_line(usage, width, now)
     if limits:
         lines.append(limits)
@@ -802,7 +808,7 @@ def render(items, width, now, selected, header, reading=False, repo=None, gh=Non
     spans = {}
     for phase, (name, glyph, color) in PHASES.items():
         group = [(i, it) for i, it in enumerate(items) if it['phase'] == phase]
-        if not group and phase == 'done':
+        if not group and phase in ('close', 'done'):
             continue
         lines.append(fit([Seg(f' {name}', fg=color, bold=True), Seg(f'  {len(group)}', dim=True)], width))
         if not group:

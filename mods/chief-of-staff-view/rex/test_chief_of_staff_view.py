@@ -143,9 +143,17 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(set(items), {4530})
         self.assertEqual([p['n'] for p in items[4530]['prs']], [4542, 4538])  # its own PR last: the card's PR
         self.assertEqual((items[4530]['phase'], items[4530]['ask']),
-                         ('yours', 'PR #4538 merged: check it, then close the issue'))
+                         ('close', 'PR #4538 merged: check FOL-2272, then close it in Linear'))
         text = '\n'.join(plain(l) for l in v.render(v.order(list(items.values())), 100, NOW, None, 'h')[0])
-        self.assertIn('ISSUE #4530 FOL-2272  open  · PR #4538  merged', text)
+        self.assertIn(' TO CLOSE  1', text)
+        self.assertIn('◆ ISSUE #4530 FOL-2272  open  · PR #4538  merged', text)
+
+    def test_an_issue_left_open_after_its_closing_pr_merged_is_to_close(self):
+        items = self.items([agent('a', 'Fix #576'), agent('b', 'Look at #577, see #590')],
+                           [gh(576), gh(596, 'pr', 'merged', closes=[576]), gh(577), gh(590, 'pr', 'merged')])
+        self.assertEqual((items[576]['phase'], items[576]['ask']),
+                         ('close', 'PR #596 merged but #576 is still open: check it, then close it'))
+        self.assertEqual(items[577]['phase'], 'yours')  # a merged PR it only mentions doesn't close it
 
     def test_a_linear_keys_issue_is_the_one_its_bot_comment_links_back_from(self):
         calls = []
