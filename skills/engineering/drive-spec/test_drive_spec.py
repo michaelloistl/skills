@@ -335,9 +335,14 @@ args = sys.argv[1:]
 st["calls"].append(" ".join(args))
 assert args[0] == "api", args
 method, endpoint, fields, jq, silent, i = None, None, {}, None, False, 1
+include, if_none_match = False, None
 while i < len(args):
     a = args[i]
     if a == "--paginate": pass
+    elif a == "-i": include = True
+    elif a == "-H":
+        i += 1; name, _, value = args[i].partition(":")
+        if name.lower() == "if-none-match": if_none_match = value.strip()
     elif a == "--silent": silent = True
     elif a == "--jq": i += 1; jq = args[i]
     elif a == "-X": i += 1; method = args[i]
@@ -466,6 +471,18 @@ elif parts[:1] == ["pulls"] and parts[2:] == ["merge"] and method == "PUT":
 else:
     die(f"unexpected gh {' '.join(args)}")
 
+if include:
+    import hashlib
+    etag = 'W/"' + hashlib.sha1(json.dumps(out, sort_keys=True).encode()).hexdigest() + '"'
+    if if_none_match and if_none_match.removeprefix("W/") == etag.removeprefix("W/"):
+        st.setdefault("not_modified", []).append(endpoint)
+        json.dump(st, open(STATE, "w"))
+        print(f"HTTP/2.0 304 Not Modified\nEtag: {etag.removeprefix('W/')}\n")
+        if jq:
+            print("unexpected end of JSON input", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
+    print(f"HTTP/2.0 200 OK\nEtag: {etag}\n")
 json.dump(st, open(STATE, "w"))
 if out is not None and not silent:
     if jq:
@@ -768,6 +785,34 @@ class IssueCache(Cli):
         self.assertIn("#12", out.stdout)
         self.assertNotIn("#11", out.stdout)
 
+    def test_the_list_starts_at_the_caches_fetch_time(self):
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("plan", "10")
+        fetched_at = json.loads((self.repo / ".git" / "drive-spec" / "spec-10" / "issues.json").read_text())["fetched_at"]
+        self.run_ds("plan", "10")
+        first, second = [re.search(r"since=(\S+)", c).group(1) for c in self.lists()]
+        self.assertLess(first, fetched_at)
+        self.assertEqual(second, fetched_at)
+
+    def test_unchanged_reads_answer_304_and_changes_still_show(self):
+        self.state["sub_issues"] = [11, 12]
+        self.state["deps"] = {"12": [11]}
+        self.save()
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("plan", "10")
+        self.assertEqual(self.gh_state().get("not_modified", []), [])
+        self.run_ds("plan", "10")
+        stale = [e.split("/", 3)[3] for e in self.gh_state()["not_modified"]]
+        self.assertIn("issues/10", stale)
+        self.assertIn("issues/10/sub_issues", stale)
+        self.assertIn("issues/12/dependencies/blocked_by", stale)
+        self.assertTrue(any(e.startswith("pulls?") for e in stale))
+        self.edit_state(lambda st: st["issues"]["11"].update(state="closed"))
+        out = self.run_ds("plan", "10", "--json")
+        slices = {s["number"]: s["state"] for s in json.loads(out.stdout)["slices"]}
+        self.assertEqual(slices[11], "closed")
+        self.assertEqual(slices[12], "todo")
+
     def test_an_unblocked_slice_stays_unblocked_while_the_list_lags(self):
         self.run_ds("gate", "10", GATE)
         self.run_ds("plan", "10")
@@ -781,6 +826,45 @@ class IssueCache(Cli):
         out = self.run_ds("frontier", "10", "--sequential")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("#11", out.stdout)
+
+
+class SharedPlan(Cli):
+    def notes(self):
+        return self.repo / ".git" / "drive-spec" / "spec-10"
+
+    def calls(self):
+        return len(self.gh_state()["calls"])
+
+    def test_a_plan_is_kept_and_reused_while_young(self):
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("plan", "10")
+        kept = json.loads((self.notes() / "plan.json").read_text())
+        self.assertEqual([s["number"] for s in kept["plan"]["slices"]], [11, 12])
+        before = self.calls()
+        out = self.run_ds("plan", "10", "--json", "--max-age", "60")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), kept["plan"])
+        self.assertEqual(self.calls(), before)
+        self.run_ds("plan", "10", "--json", "--max-age", "0")
+        self.assertGreater(self.calls(), before)
+
+    def test_an_old_plan_is_reused_while_a_build_runs(self):
+        self.run_ds("gate", "10", GATE)
+        self.run_ds("plan", "10")
+        kept = json.loads((self.notes() / "plan.json").read_text())
+        (self.notes() / "plan.json").write_text(json.dumps(dict(kept, at=0)))
+        (self.notes() / "build.lock").write_text(str(os.getpid()))
+        before = self.calls()
+        self.run_ds("plan", "10", "--json", "--max-age", "60")
+        self.assertEqual(self.calls(), before)
+        (self.notes() / "build.lock").write_text("")
+        self.run_ds("plan", "10", "--json", "--max-age", "60")
+        self.assertGreater(self.calls(), before)
+
+    def test_no_plan_is_kept_outside_a_run(self):
+        out = self.run_ds("plan", "10", "--json", "--max-age", "60")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(self.notes().exists())
 
 
 class Verify(Cli):
@@ -4069,7 +4153,7 @@ class Questions(DispatcherCase):
                       (self.repo / ".git" / "drive-spec" / "spec-10" / "brief-11.md").read_text())
 
 
-FAST = (Parsing, Refusals, Order, States, OutsideBlockers, Pick, Mode, Brief, Report, Guarded, PaneRecord,
+FAST = (Parsing, Refusals, SharedPlan, Order, States, OutsideBlockers, Pick, Mode, Brief, Report, Guarded, PaneRecord,
         Plan, IssueCache, Frontier, Outside, Defer, Land)
 
 

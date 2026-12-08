@@ -46,9 +46,10 @@ LABEL_COLORS = {"agent:in-progress": "0E8A16", "agent:blocked": "B60205", "agent
 
 
 class Failed(Exception):
-    def __init__(self, message, code=1):
+    def __init__(self, message, code=1, stdout=""):
         super().__init__(message)
         self.code = code
+        self.stdout = stdout
 
 
 NETWORK_GIT = {"push", "fetch", "pull", "ls-remote"}
@@ -110,7 +111,8 @@ def sh(cmd):
             time.sleep(NETWORK_BACKOFF * 2 ** (n - 1))
             continue
         if out.returncode != 0:
-            raise Failed(f"{' '.join(cmd[:3])}: {out.stderr.strip() or f'exit {out.returncode}'}")
+            raise Failed(f"{' '.join(cmd[:3])}: {out.stderr.strip() or f'exit {out.returncode}'}",
+                         stdout=out.stdout)
         return out.stdout
 
 
@@ -325,6 +327,57 @@ def gh(*args):
     return sh(["gh", "api", *args])
 
 
+HTTP_STATUS = re.compile(r"^HTTP/\S+ (\d{3})")
+
+
+def split_included(text):
+    """`gh api -i` output as (statuses, etag, has_next, body): one header block per page, the first page's ETag."""
+    statuses, etag, has_next, body, in_headers = [], None, False, [], False
+    for line in text.splitlines():
+        m = HTTP_STATUS.match(line)
+        if m:
+            statuses.append(int(m.group(1)))
+            in_headers = True
+        elif in_headers and not line.strip():
+            in_headers = False
+        elif in_headers:
+            name, _, value = line.partition(":")
+            if name.lower() == "etag" and len(statuses) == 1:
+                etag = value.strip()
+            elif name.lower() == "link" and 'rel="next"' in value:
+                has_next = True
+        else:
+            body.append(line)
+    return statuses, etag, has_next, "\n".join(body) + ("\n" if body else "")
+
+
+def conditional_get(etags, path, jq, paginate=False):
+    """A GET sent with the ETag of the last answer when `etags` holds one, so an unchanged resource answers 304 and
+    costs no rate limit; the stored output stands in for it. Only a one-page answer is stored: a 304 on the first
+    page says nothing of the rest. `etags` (an `ETags`) None sends a plain GET."""
+    flags = ["--paginate"] if paginate else []
+    if etags is None:
+        return gh(*flags, path, "--jq", jq)
+    key = f"{path} {jq}"
+    old = etags.get(key)
+    header = ["-H", f"If-None-Match: {old['etag']}"] if old else []
+    try:
+        text = gh("-i", *header, *flags, path, "--jq", jq)
+    except Failed as e:
+        statuses = split_included(e.stdout or "")[0]
+        if old and statuses[:1] == [304]:
+            etags.keep(key, old)
+            return old["body"]
+        raise
+    statuses, etag, has_next, body = split_included(text)
+    if old and statuses[:1] == [304]:
+        etags.keep(key, old)
+        return old["body"]
+    if etag and len(statuses) == 1 and not has_next:
+        etags.keep(key, {"etag": etag, "body": body})
+    return body
+
+
 def uncommitted(wt, count_untracked=True):
     """The paths of the worktree's changes no commit has; `count_untracked=False` leaves untracked files out."""
     status = sh(["git", "-C", str(wt), "status", "--porcelain", *([] if count_untracked else ["--untracked-files=no"])])
@@ -369,6 +422,7 @@ class Run:
         self.root = self.repo_dir / (self.config.get("worktreeRoot") or ".claude/worktrees")
         self.notes = self.common / "drive-spec" / (spec if isinstance(spec, str) else f"spec-{spec}")
         self.cloud = os.environ.get("CLAUDE_CODE_REMOTE") == "true"
+        self.etags = None
 
     def heads(self, pattern="agent/*"):
         out = git(self.repo_dir, "ls-remote", "--heads", "origin", pattern)
@@ -385,7 +439,7 @@ class Run:
         query = f"state={state}&base={base}&per_page=100"
         if head:
             query += f"&head={self.repo.split('/')[0]}:{head}"
-        return json_lines(gh("--paginate", f"repos/{self.repo}/pulls?{query}", "--jq", PR_FIELDS))
+        return json_lines(conditional_get(self.etags, f"repos/{self.repo}/pulls?{query}", PR_FIELDS, paginate=True))
 
     def current(self):
         """The status file as last written, `{}` when there is none."""
@@ -472,23 +526,60 @@ def read_issue_cache(run):
     return {}, None
 
 
-def write_issue_cache(cache, known, fetched_at):
+def cached_etags(cache):
+    try:
+        return json.loads(cache.read_text()).get("etags") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def write_issue_cache(cache, known, fetched_at, etags=None):
+    """`etags` None keeps the ETags the cache holds."""
+    data = {"fetched_at": fetched_at, "issues": known, "etags": cached_etags(cache) if etags is None else etags}
     tmp = cache.with_name(f".issues.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"fetched_at": fetched_at, "issues": known}))
+    tmp.write_text(json.dumps(data))
     os.replace(tmp, cache)
+
+
+class ETags:
+    """The ETags the issue cache stores, and the ones this plan used: only those are stored again, so the set follows
+    the open slices."""
+
+    def __init__(self, stored):
+        self.stored, self.used = stored, {}
+
+    def get(self, key):
+        return self.stored.get(key)
+
+    def keep(self, key, entry):
+        self.used[key] = entry
+
+
+def save_etags(run):
+    cache = issue_cache(run)
+    if run.etags is None or not cache:
+        return
+    try:
+        data = json.loads(cache.read_text())
+        write_issue_cache(cache, data["issues"], data["fetched_at"], run.etags.used)
+    except (OSError, ValueError, KeyError):
+        pass
 
 
 def spec_issues(run):
     """Every issue whose body names the spec: the search endpoint's matches, plus every issue updated within the
-    search index's lag (`SEARCH_LAG_SECONDS`), listed exactly, so an issue written seconds ago is still found. Never a
-    scan of every issue: a large repo's full list outlasts the network timeout. A cached copy (`issue_cache`) newer
-    than the fetched one wins; one neither call returned and older than the lag no longer names the spec."""
-    known, _ = read_issue_cache(run)
+    search index's lag (`SEARCH_LAG_SECONDS`), listed exactly, so an issue written seconds ago is still found. The
+    list starts at the cache's `fetched_at` when that is later, as the cache already holds what an earlier list found
+    before it. Never a scan of every issue: a large repo's full list outlasts the network timeout. A cached copy
+    (`issue_cache`) newer than the fetched one wins; one neither call returned and older than the lag no longer names
+    the spec."""
+    known, fetched_at = read_issue_cache(run)
     begun = datetime.now(timezone.utc).timestamp()
     since = datetime.fromtimestamp(begun - SEARCH_LAG_SECONDS, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    listed_since = max(since, fetched_at) if fetched_at else since
     q = urllib.parse.quote(f'"#{run.spec}" in:body is:issue repo:{run.repo}')
     found = json_lines(gh("--paginate", f"search/issues?q={q}&per_page=100", "--jq", f".items[] | {ISSUE_JQ}"))
-    found += json_lines(gh("--paginate", f"repos/{run.repo}/issues?state=all&per_page=100&since={since}",
+    found += json_lines(gh("--paginate", f"repos/{run.repo}/issues?state=all&per_page=100&since={listed_since}",
                            "--jq", f".[] | {ISSUE_JQ}"))
     found = newest(found)
     fetched = {i["number"] for i in found}
@@ -518,10 +609,12 @@ def refresh_issue(run, m):
 
 def fetch(run):
     spec, repo = run.spec, run.repo
-    spec_issue = json.loads(gh(f"repos/{repo}/issues/{spec}", "--jq", "{number,title,body,state,pull_request}"))
+    spec_issue = json.loads(conditional_get(run.etags, f"repos/{repo}/issues/{spec}",
+                                            "{number,title,body,state,pull_request}"))
     known = {i["number"]: i for i in spec_issues(run)}
     try:
-        subs = json_lines(gh("--paginate", f"repos/{repo}/issues/{spec}/sub_issues", "--jq", f".[] | {ISSUE_JQ}"))
+        subs = json_lines(conditional_get(run.etags, f"repos/{repo}/issues/{spec}/sub_issues", f".[] | {ISSUE_JQ}",
+                                          paginate=True))
     except Failed as e:
         if "404" not in str(e):
             raise
@@ -548,8 +641,8 @@ def blocker_facts(run, issues):
         if i.get("state") == "closed":
             continue
         try:
-            found = json_lines(gh("--paginate", f"repos/{run.repo}/issues/{m}/dependencies/blocked_by",
-                                  "--jq", ".[] | {number, state}"))
+            found = json_lines(conditional_get(run.etags, f"repos/{run.repo}/issues/{m}/dependencies/blocked_by",
+                                               ".[] | {number, state}", paginate=True))
         except Failed as e:
             if "404" not in str(e):
                 raise
@@ -558,20 +651,77 @@ def blocker_facts(run, issues):
         states.update((b["number"], b["state"]) for b in found)
         for b in set(blockers_of(i.get("body"))) - set(slices) - set(states):
             states[b] = known[b]["state"] if b in known else \
-                json.loads(gh(f"repos/{run.repo}/issues/{b}", "--jq", "{state}"))["state"]
+                json.loads(conditional_get(run.etags, f"repos/{run.repo}/issues/{b}", "{state}"))["state"]
     return native, states
 
 
 def make_plan(run):
+    """The plan from the tracker, its per-issue reads made conditional on the cached ETags, then kept in the notes'
+    `plan.json` for the views to share."""
     label = (run.config.get("localOnly") or {}).get("label")
-    facts = fetch(run)
-    native, states = blocker_facts(run, facts[1])
-    return build_plan(*facts, held_label=label, cloud=run.cloud, native_blockers=native, outside_states=states)
+    cache = issue_cache(run)
+    run.etags = ETags(cached_etags(cache)) if cache else None
+    try:
+        facts = fetch(run)
+        native, states = blocker_facts(run, facts[1])
+        save_etags(run)
+    finally:
+        run.etags = None
+    plan = build_plan(*facts, held_label=label, cloud=run.cloud, native_blockers=native, outside_states=states)
+    write_plan_cache(run, plan)
+    return plan
 
 
-def cmd_plan(spec, as_json):
+def plan_cache(run):
+    return run.notes / "plan.json"
+
+
+def read_plan_cache(run):
+    """The plan `plan.json` holds and when it was made, or (None, None)."""
+    try:
+        data = json.loads(plan_cache(run).read_text())
+        return data["plan"], float(data["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+
+
+def write_plan_cache(run, plan):
+    """Keeps the plan in the notes, where the views read it. Not outside a run: no notes, nothing written."""
+    if not run.notes.is_dir():
+        return
+    tmp = run.notes / f".plan.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps({"at": time.time(), "plan": plan}))
+    os.replace(tmp, plan_cache(run))
+
+
+def building(run):
+    """Whether a `drive-spec build` for the spec is running: `build.lock` holds its pid."""
+    try:
+        return alive(int((run.notes / "build.lock").read_text().strip()))
+    except (OSError, ValueError):
+        return False
+
+
+def shared_plan(run, max_age):
+    """The plan `plan.json` holds when younger than `max_age` seconds, or whatever its age while a build runs, as
+    the build writes it each time it computes the frontier. Else one caller makes it, under `plan.lock`; the others
+    wait and read what it wrote."""
+    plan, at = read_plan_cache(run)
+    if plan is not None and (time.time() - at < max_age or building(run)):
+        return plan
+    if not run.notes.is_dir():
+        return make_plan(run)
+    with open(run.notes / "plan.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        plan, at = read_plan_cache(run)
+        if plan is not None and time.time() - at < max_age:
+            return plan
+        return make_plan(run)
+
+
+def cmd_plan(spec, as_json, max_age=None):
     run = Run(spec)
-    plan = make_plan(run)
+    plan = make_plan(run) if max_age is None else shared_plan(run, max_age)
     print(json.dumps(plan, indent=2) if as_json else render(plan))
     if plan["refuse"]:
         return REFUSE
@@ -2328,11 +2478,14 @@ def cmd_build(spec, sequential, max_slices, wait=None):
         raise Failed(f"the agent command `{argv[0]}` is not on PATH: install it, or set `agent` in "
                      ".claude/drive-spec.json", REFUSE)
     run.notes.mkdir(parents=True, exist_ok=True)
-    lock = open(run.notes / "build.lock", "w")  # held to the call's end; not inherited by the agents it launches
+    lock = open(run.notes / "build.lock", "a")  # held to the call's end; not inherited by the agents it launches
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Failed(f"another `drive-spec build {spec}` is running: one build per spec at a time", REFUSE)
+    lock.truncate(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
     deadline = None if wait is None else time.monotonic() + wait * 60
     beat = Heartbeat(run)
     procs = {}  # the agents this call launched: polled, as `alive` reads an unwaited child as running
@@ -3689,6 +3842,8 @@ def main():
     pl = sub.add_parser("plan", help="a spec's slices in build order, each with its state; exit 2 to refuse the spec")
     pl.add_argument("spec")
     pl.add_argument("--json", action="store_true")
+    pl.add_argument("--max-age", type=float, metavar="SECONDS",
+                    help="reuse the run's plan.json when younger, or while a build runs; one caller refreshes it")
     g = sub.add_parser("gate", help="print the run's verify gate, or pin one for the run")
     g.add_argument("spec")
     g.add_argument("command", nargs="?")
@@ -3800,7 +3955,7 @@ def main():
         else None if args.spec is None else int(args.spec.lstrip("#"))
     try:
         if args.cmd == "plan":
-            code = cmd_plan(spec, args.json)
+            code = cmd_plan(spec, args.json, args.max_age)
         elif args.cmd == "gate":
             code = cmd_gate(spec, args.command, args.base)
         elif args.cmd == "verify":
