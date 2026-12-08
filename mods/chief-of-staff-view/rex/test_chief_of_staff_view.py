@@ -105,6 +105,8 @@ class GroupTest(unittest.TestCase):
         self.assertTrue(v.gh_due({'gh': gh(1, state='closed', subs=[(2, 'open')]), 'at': 0}, NOW))
         self.assertTrue(v.gh_due({'gh': gh(1), 'at': NOW - v.GH_S - 1}, NOW))
         self.assertFalse(v.gh_due({'gh': None, 'at': NOW - v.GH_S - 1, 'failed': True}, NOW))
+        self.assertFalse(v.gh_due({'gh': gh(1), 'at': NOW - v.GH_S - 1}, NOW, merged=True))
+        self.assertTrue(v.gh_due({'gh': gh(1), 'at': NOW - v.GH_MERGED_S - 1}, NOW, merged=True))
 
     def items(self, agents, ghs=(), runs=None):
         return {i['key']: i for i in v.build_items({a['id']: a for a in agents}, {g['n']: g for g in ghs},

@@ -32,6 +32,7 @@ from drive_spec_view import Seg, ago, bar, blank, card, fit, hit_at, paint, pars
 TICK_S = 2
 FOLLOW_S = 5
 GH_S = 60
+GH_MERGED_S = 10 * 60  # an open issue whose PR merged waits on a person's QA: it changes slowly
 GH_RETRY_S = 2 * 60
 QUIET_S = 5 * 60
 STALE_S = 60 * 60  # an agent silent this long has stopped, whatever its meta says
@@ -539,14 +540,15 @@ def find_linear(repo, key):
         return False
 
 
-def gh_due(entry, now):
-    """Whether to read an issue or PR again: never once merged or closed, else every minute, or 10 after a failure."""
+def gh_due(entry, now, merged=False):
+    """Whether to read an issue or PR again: never once merged or closed, else every minute, or 10 after a failure.
+    `merged`, an open issue whose work has merged and waits on QA (phase `close`), every 10 minutes."""
     if not entry:
         return True
     g = entry.get('gh')
     if g and g['state'] in ('merged', 'closed') and all(s['state'] == 'closed' for s in g['subs']):
         return False
-    return now - entry['at'] > (GH_RETRY_S if entry.get('failed') else GH_S)
+    return now - entry['at'] > (GH_RETRY_S if entry.get('failed') else GH_MERGED_S if merged else GH_S)
 
 
 def pr_homes(gh, linear=None):
@@ -1025,7 +1027,8 @@ class App:
             self.runs = runs
             nums = {n for a in agents.values() for n in refs_of(a, agents, linear)}
             nums |= {h for n, h in pr_homes(gh, linear).items() if n in nums}
-            due = [n for n in sorted(nums) if gh_due(self.gh.get(n), now)]
+            merged = {it['key'] for it in self.items if it['phase'] == 'close'}
+            due = [n for n in sorted(nums) if gh_due(self.gh.get(n), now, n in merged)]
             keys = linear_keys(agents) | {k for n, g in gh.items() if n in nums and g['kind'] == 'pr'
                                           for k in g.get('linear', [])}
             keys = [k for k in sorted(keys) if linear_due(self.linear.get(k), now)]
