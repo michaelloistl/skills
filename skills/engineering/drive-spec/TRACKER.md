@@ -78,7 +78,7 @@ A fresh comment on the spec issue as the run's last action, never an edit: edits
 
 Draft, `spec branch → base`, opened by `drive-spec land` when the first slice lands; an open one already there is left as is. Base comes from the status file, then `baseBranch` in `.claude/drive-spec.json`, then the repo's default branch. The body lists every slice in build order, including those not yet built. It says `Ref #<spec>` while any slice is open, so merging the draft early cannot close the spec.
 
-`drive-spec confirm` (step 8) refuses while a slice is open or the spec branch HEAD on origin is not green, then rewrites the body: `Closes #<spec>`, the slices, then `Verification:` (the gate, the spec HEAD's verdict, and each slice's verdict and local or run proof from its PR), then `Unverified:` and `Deviations:` with each slice's list from its merged PR (a slice whose list is `none` is left out; `Unverified: none` or `Deviations: none` when no slice has one), then `Left from review:` with what `drive-spec reviewed --left` kept (or `--left`). It never marks the PR ready.
+`drive-spec confirm` (step 8) refuses while a slice is open or the spec branch HEAD on origin is not green, then rewrites the body: `Refs #<spec>` (never `Closes`: the spec issue closes by hand after QA), the slices, then `Verification:` (the gate, the spec HEAD's verdict, and each slice's verdict and local or run proof from its PR), then `Unverified:` and `Deviations:` with each slice's list from its merged PR (a slice whose list is `none` is left out; `Unverified: none` or `Deviations: none` when no slice has one), then `Left from review:` with what `drive-spec reviewed --left` kept (or `--left`). It never marks the PR ready.
 
 ## Halting
 

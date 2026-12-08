@@ -13,7 +13,7 @@ Round <k> raised these, each citing the written rule it breaks (`Rule:`) or how 
 
 <findings>
 
-Fix every one. Test-first where a test can exist: write it, watch it fail, make it pass; a `Fails:` finding's test reproduces its steps. Change only what the findings ask for.
+Fix every one. Test-first where a test can exist: write it, watch it fail, make it pass; a finding's tests cover the acceptance criterion it breaks, its `Criterion:` line, or its `Rule:` when that quotes the spec or a slice: each branch of every condition the fix changes, the default and an explicit choice, and each played twice in a row. Hunt **stale state** as the reviewer does: play it twice and then change what it depends on; state the second action should clear or recompute and keeps is still the bug. Change only what the findings ask for.
 
 Before the gate, run the repo's lint command, as `CLAUDE.md` or `AGENTS.md` names it, and the tests of every class you changed, until both pass. Commit in imperative present tense, one commit or a few focused ones, subject line only. No Co-Authored-By, no generated-with trailer. Those are your gate: the full verify gate runs once, when a review round comes back clean. Never skip, sleep or rerun a failing test until it passes: a red you cannot trace to a cause is red, so report it, naming the test. Weaken no test and no file of the gate to clear a finding.
 

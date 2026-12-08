@@ -49,6 +49,102 @@ def states(p):
     return {s["number"]: s["state"] for s in p["slices"]}
 
 
+class NetworkRetry(unittest.TestCase):
+    def setUp(self):
+        self.calls, self.sleeps = [], []
+        self.answers = []
+        real_run, real_sleep = ds.subprocess.run, ds.time.sleep
+
+        def run(cmd, **kw):
+            self.calls.append((cmd, kw.get("timeout")))
+            answer = self.answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return subprocess.CompletedProcess(cmd, answer[0], answer[1], answer[2])
+
+        ds.subprocess.run, ds.time.sleep = run, self.sleeps.append
+        self.addCleanup(setattr, ds.subprocess, "run", real_run)
+        self.addCleanup(setattr, ds.time, "sleep", real_sleep)
+
+    def test_a_push_retries_a_refusal_then_succeeds_with_backoff(self):
+        self.answers = [(128, "", "fatal: unable to access: Failed to connect: Connection refused"),
+                        (128, "", "fatal: unable to access: gnutls_handshake() failed"), (0, "ok", "")]
+        self.assertEqual(ds.git("/w", "push", "origin", "HEAD"), "ok")
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual({t for _, t in self.calls}, {ds.NETWORK_TIMEOUT})
+        self.assertEqual(self.sleeps, [2, 4])
+
+    def test_a_push_is_not_retried_after_a_reset(self):
+        self.answers = [(128, "", "fatal: unable to access: Connection reset by peer")]
+        with self.assertRaises(ds.Failed):
+            ds.git("/w", "push", "origin", "HEAD")
+        self.assertEqual((len(self.calls), self.sleeps), (1, []))
+
+    def test_a_posted_comment_is_not_retried_after_a_timeout(self):
+        self.answers = [subprocess.TimeoutExpired(["gh"], 60)]
+        with self.assertRaises(ds.Failed):
+            ds.gh("repos/acme/app/issues/1/comments", "-f", "body=hi", "--silent")
+        self.assertEqual((len(self.calls), self.sleeps), (1, []))
+
+    def test_a_patch_is_not_retried_after_a_reset_or_a_timeout_message(self):
+        for stderr in ("read: connection reset by peer", "net/http: request canceled (Client.Timeout exceeded)"):
+            self.calls, self.sleeps = [], []
+            self.answers = [(1, "", stderr)]
+            with self.assertRaises(ds.Failed):
+                ds.gh("-X", "PATCH", "repos/acme/app/pulls/2", "-f", "body=x", "--silent")
+            self.assertEqual((len(self.calls), self.sleeps), (1, []))
+
+    def test_a_write_retries_failures_before_the_request_is_sent(self):
+        self.answers = [(1, "", "dial tcp: lookup api.github.com: no such host"),
+                        (1, "", "net/http: TLS handshake timeout"), (0, "{}", "")]
+        self.assertEqual(ds.gh("-X", "DELETE", "repos/acme/app/issues/1/labels/x", "--silent"), "{}")
+        self.assertEqual((len(self.calls), self.sleeps), (3, [2, 4]))
+
+    def test_a_read_with_fields_and_an_explicit_get_keeps_the_full_retry_list(self):
+        self.answers = [(1, "", "read: connection reset by peer"), (0, "[]", "")]
+        self.assertEqual(ds.gh("--method", "GET", "repos/acme/app/issues", "-f", "state=all"), "[]")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_what_counts_as_a_write(self):
+        for cmd in (["gh", "api", "-XPOST", "x"], ["gh", "api", "--method=put", "x"], ["gh", "api", "x", "-F", "a=1"],
+                    ["gh", "api", "x", "--input", "-"], ["gh", "api", "x", "--raw-field=a=1"],
+                    ["git", "-C", "/w", "push", "origin"]):
+            self.assertTrue(ds.writes(cmd), cmd)
+        for cmd in (["gh", "api", "x"], ["gh", "api", "-X", "GET", "x", "-f", "a=1"], ["gh", "api", "x", "--jq", ".a"],
+                    ["git", "-C", "/w", "fetch", "origin"]):
+            self.assertFalse(ds.writes(cmd), cmd)
+
+    def test_gh_api_retries_a_timeout_and_gives_up_after_three_tries(self):
+        self.answers = [subprocess.TimeoutExpired(["gh"], 60)] * 3
+        with self.assertRaises(ds.Failed) as e:
+            ds.gh("repos/acme/app/issues/1")
+        self.assertIn("3 tries", str(e.exception))
+        self.assertEqual(len(self.calls), 3)
+
+    def test_a_refused_fetch_retries(self):
+        self.answers = [(128, "", "ssh: connect to host github.com port 22: Connection refused"), (0, "", "")]
+        ds.git("/w", "fetch", "--quiet", "origin")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_rejected_push_fails_at_once(self):
+        self.answers = [(1, "", "! [rejected] HEAD -> main (non-fast-forward)")]
+        with self.assertRaises(ds.Failed):
+            ds.git("/w", "push", "origin", "HEAD")
+        self.assertEqual((len(self.calls), self.sleeps), (1, []))
+
+    def test_a_local_command_never_retries_and_keeps_its_timeout(self):
+        self.answers = [(128, "", "fatal: Connection reset by peer")]
+        with self.assertRaises(ds.Failed):
+            ds.git("/w", "merge", "--ff-only", "origin/main")
+        self.assertEqual(self.calls, [(["git", "-C", "/w", "merge", "--ff-only", "origin/main"], 120)])
+
+    def test_a_local_timeout_is_not_retried(self):
+        self.answers = [subprocess.TimeoutExpired(["git"], 120)]
+        with self.assertRaises(ds.Failed):
+            ds.git("/w", "status")
+        self.assertEqual(len(self.calls), 1)
+
+
 class Parsing(unittest.TestCase):
     def test_parent_is_first_ref_in_its_section(self):
         body = "## What\n\nSee #99.\n\n## Parent\n\n#10 (and #11)\n\n## Blocked by\n\n#3\n"
@@ -1578,6 +1674,19 @@ def result(session, text):
     print(json.dumps({"type": "result", "subtype": "success", "session_id": session, "result": text}), flush=True)
 
 
+def limited(session):
+    secs = open(os.path.join(fix, f"limit-{m}")).read().strip() if os.path.exists(os.path.join(fix, f"limit-{m}")) \
+        else "0"
+    line = "You've hit your 5-hour limit · resets 1:50pm (Atlantic/Madeira)"
+    info = {"status": "rejected", "resetsAt": int(time.time() + float(secs)), "rateLimitType": "five_hour"}
+    print(json.dumps({"type": "rate_limit_event", "rate_limit_info": info, "session_id": session}), flush=True)
+    print(json.dumps({"type": "assistant", "error": "rate_limit", "is_api_error_message": True, "api_error_status": 429,
+                      "message": {"content": [{"type": "text", "text": line}]}, "session_id": session}), flush=True)
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
+                      "api_error": "usage_limit_reached", "session_id": session, "result": line}), flush=True)
+    sys.exit(0)
+
+
 def block(sha, verdict, line, deviations=()):
     return "<report>" + json.dumps({"sha": sha, "verdict": verdict, "verdictLine": line, "deviations": list(deviations),
                                     "unverified": [], "proof": proof}) + "</report>"
@@ -1615,7 +1724,12 @@ if "--resume" in sys.argv:
     with open(os.path.join(fix, f"resumes-{m}"), "a") as f:
         f.write(json.dumps(sys.argv[1:]) + "\n")
     print(json.dumps({"type": "system", "subtype": "init", "session_id": session}), flush=True)
-    if mode == "undeclared":
+    if mode == "limit-always":
+        limited(session)
+    if mode == "limit-once":
+        commit(f"work-{m}.txt", f"Build #{m}")
+        result(session, block(head(), "green", verify()))
+    elif mode == "undeclared":
         result(session, block(head(), "green", verify(), ["test_old.py: superseded by work-11.txt"]))
     elif mode == "dirty":
         subprocess.run(["git", "checkout", "--", "."], check=True)
@@ -1639,6 +1753,8 @@ print(json.dumps({"type": "system", "subtype": "init", "session_id": f"sess-{m}"
 while os.path.exists(os.path.join(fix, f"hold-{m}")) and not any(
         os.path.exists(os.path.join(fix, go)) for go in ("go", f"go-{m}")):
     time.sleep(0.05)
+if mode.startswith("limit"):
+    limited(f"sess-{m}")
 die = os.path.join(fix, f"die-{m}")
 if os.path.exists(die):
     left = int(open(die).read().strip() or 1) - 1
@@ -1919,10 +2035,58 @@ class Build(BuildCase):
             {"verify": GATE, "agentResume": ["claude", "--resume", "{session}", "--fork-session=no"]}))
         out = self.run_ds("build", "10", "--sequential")
         self.assertIn("resumed #11: the implementer's report is missing", out.stdout)
+        self.assertNotIn("limit", out.stdout)
         self.assert_halted(out, 11, "still no valid report after one resume", f"log {self.log(11)}")
         [argv] = self.resumes(11)
         self.assertEqual(argv[:3], ["--resume", "sess-11", "--fork-session=no"])
         self.assertEqual(self.gh_state()["pulls"], [])
+
+    def test_a_usage_limit_is_waited_out_then_the_session_resumed_with_no_report_resume_spent(self):
+        self.mode(11, "limit-once")
+        (self.tmp / "limit-11").write_text("6")
+        (self.tmp / "hold-11").write_text("")
+        self.assertEqual(self.run_ds("build", "10", "--sequential", "--wait-minutes", "0.01").returncode, 6)
+        (self.tmp / "go").write_text("")
+        self.finished(11)
+        out = self.run_ds("build", "10", "--sequential", "--wait-minutes", "0.01")
+        self.assertEqual(out.returncode, 6, out.stdout + out.stderr)
+        lines = out.stdout.splitlines()
+        self.assertRegex(lines[0], r"^limited #11: its implementer hit a usage limit \(You've hit your 5-hour limit · "
+                                   r"resets 1:50pm \(Atlantic/Madeira\)\); it resumes at \S+, wait 1 of 4$")
+        self.assertRegex(lines[-1], r"^waiting #11: a usage limit holds its agent until \S+; run this same command "
+                                    r"again to keep waiting$")
+        entry = self.status_file()["agents"]["11"]
+        self.assertEqual((entry["limit_waits"], "resumed" in entry, self.resumes(11)), (1, False, []))
+        self.assertGreater(datetime.fromisoformat(entry["limit_until"]), datetime.now(timezone.utc))
+        notes = self.tmp / "next-notes"
+        notes.mkdir()
+        (notes / "run.json").write_text("{}")
+        step, command = ds.next_step(types.SimpleNamespace(spec=10, notes=notes, config={}), self.status_file())
+        self.assertEqual(step, "build")
+        self.assertRegex(command, r"^`drive-spec build 10`, which waits out a usage limit until \S+$")
+        self.assertEqual(self.comments(11), [])
+        done = self.run_ds("build", "10", "--sequential")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertRegex(lines[0], r"^resumed #11: its usage limit has reset; implementer pid \d+$")
+        self.assertRegex(lines[1], r"^reported #11: green [0-9a-f]{12}")
+        self.assertEqual(lines[2:4], ["integrated #11: merged #100", "landed #11"])
+        [argv] = self.resumes(11)
+        self.assertEqual(argv[-5:-1], ["--resume", "sess-11", "--model", "opus"])
+        self.assertIn("usage limit (You've hit your 5-hour limit", argv[-1])
+        self.assertIn(str(self.repo / ".git" / "drive-spec" / "spec-10" / "brief-11.md"), argv[-1])
+        self.assertEqual(len(self.spawns(11)), 1)
+        self.assertEqual(self.gh_state()["issues"]["11"]["state"], "closed")
+
+    def test_a_usage_limit_hit_past_the_cap_halts_naming_the_limit(self):
+        self.mode(11, "limit-always")
+        self.env["DRIVE_SPEC_LIMIT_BACKOFF_SECONDS"] = "0"
+        out = self.run_ds("build", "10", "--sequential")
+        self.assertEqual(len([x for x in out.stdout.splitlines() if x.startswith("limited #11: ")]), ds.LIMIT_WAITS)
+        self.assert_halted(out, 11, f"its implementer hit a usage limit {ds.LIMIT_WAITS + 1} times in a row: "
+                                    "You've hit your 5-hour limit · resets 1:50pm (Atlantic/Madeira)", "log ")
+        self.assertEqual((len(self.resumes(11)), len(self.spawns(11))), (ds.LIMIT_WAITS, 1))
+        self.assertTrue(all("usage limit" in argv[-1] for argv in self.resumes(11)))
 
     def test_agent_resume_without_a_session_placeholder_refused(self):
         (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps(
@@ -2319,6 +2483,46 @@ class WaitingBuild(BuildCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(len(self.spawns(12)), 1)
         self.assertEqual(self.git(self.repo, "show", "origin/agent/local-spec-10-export:fix.txt"), "fixed")
+
+
+class UsageLimit(unittest.TestCase):
+    """`usage_limit` reads a usage or rate limit off the agent's last run, with the reset it names."""
+
+    LINE = "You've hit your 5-hour limit · resets 1:50pm (Atlantic/Madeira)"
+
+    def log(self, *events):
+        d = Path(tempfile.mkdtemp(prefix="drive-spec-limit-"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        f = d / "agent.log"
+        f.write_text("".join(json.dumps(e) + "\n" for e in events))
+        os.utime(f, (1796648000, 1796648000))
+        return f
+
+    def init(self):
+        return {"type": "system", "subtype": "init", "session_id": "s"}
+
+    def limit(self, **extra):
+        return {"type": "result", "is_error": True, "api_error_status": 429, "api_error": "usage_limit_reached",
+                "result": self.LINE, **extra}
+
+    def test_reads_the_reset_from_the_rejected_rate_limit_event(self):
+        event = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1796651400}}
+        hit = ds.usage_limit(self.log(self.init(), event, self.limit()))
+        self.assertEqual((hit["why"], hit["resets"]), (self.LINE, datetime.fromtimestamp(1796651400, timezone.utc)))
+
+    def test_reads_the_reset_from_the_error_line_when_no_event_names_it(self):
+        hit = ds.usage_limit(self.log(self.init(), self.limit()))
+        self.assertEqual(hit["resets"], datetime(2026, 12, 7, 13, 50, tzinfo=timezone.utc))
+
+    def test_a_429_with_no_reset_named_has_none(self):
+        hit = ds.usage_limit(self.log(self.init(), {"type": "result", "is_error": True, "api_error_status": 429,
+                                                    "result": "API Error: 429 rate_limit_error"}))
+        self.assertEqual((hit["why"], hit["resets"]), ("API Error: 429 rate_limit_error", None))
+
+    def test_a_report_or_a_limit_in_an_earlier_run_is_no_limit(self):
+        report = {"type": "result", "subtype": "success", "result": "I saw no rate limit.\n\n<report>{}</report>"}
+        self.assertIsNone(ds.usage_limit(self.log(self.init(), report)))
+        self.assertIsNone(ds.usage_limit(self.log(self.init(), self.limit(), self.init(), report)))
 
 
 class Guarded(unittest.TestCase):
@@ -2767,7 +2971,7 @@ class Confirm(DispatcherCase):
         spec_pr = self.gh_state()["pulls"][1]
         head = self.origin_sha("agent/local-spec-10-export")
         self.assertEqual(re.sub(r" at \S+", " at T", spec_pr["body"]),
-                         "Closes #10\n\nSlices, in build order:\n- #11 Create the serializer\n- #12 Wire the route\n\n"
+                         "Refs #10\n\nSlices, in build order:\n- #11 Create the serializer\n- #12 Wire the route\n\n"
                          f"Verification:\n- Gate: `{GATE}`\n- Spec branch: green {head[:12]} at T\n"
                          f"- #11 Create the serializer (#100): green {slice_head[:12]} at T\n"
                          "- #12 Wire the route: closed without a slice PR\n\n"
@@ -2791,7 +2995,7 @@ class Confirm(DispatcherCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         spec_pr = self.gh_state()["pulls"][0]
         self.assertEqual((spec_pr["base"], spec_pr["draft"]), ("main", True))
-        self.assertTrue(spec_pr["body"].startswith("Closes #10\n"))
+        self.assertTrue(spec_pr["body"].startswith("Refs #10\n"))
         self.assertTrue(spec_pr["body"].endswith("Deviations: none"))
 
 
@@ -3319,6 +3523,72 @@ class Boundaries(DispatcherCase):
         self.diverge(base_only=False)
         self.assertIn("have diverged", self.run_ds("review", "10").stderr)
 
+    def advance_main(self, name, text):
+        work = self.tmp / f"main-{name}"
+        self.git(self.tmp, "clone", "-q", str(self.origin), str(work))
+        self.commit(work, name, text, f"Add {name} on main")
+        self.git(work, "push", "-q", "origin", "main")
+
+    def test_a_clean_round_takes_base_before_the_gate_and_reviewed_accepts_the_merge(self):
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.run_ds("review", "10")
+        self.round_(1, self.CALL)
+        self.advance_main("base.txt", "x\n")
+        out = self.run_ds("review", "10")
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("merged origin/main into agent/local-spec-10-export and pushed", out.stdout)
+        self.assertIn("has no green gate verdict", out.stderr)
+        self.assertTrue((self.spec_wt / "base.txt").is_file())
+        self.assertEqual(self.origin_sha("agent/local-spec-10-export"), self.git(self.spec_wt, "rev-parse", "HEAD"))
+        self.run_ds("verify", "10", str(self.spec_wt))
+        out = self.run_ds("review", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("already holds origin/main", out.stdout)
+        self.assertIn("review clean at round 1", out.stdout)
+        out = self.run_ds("reviewed", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_a_clean_round_whose_base_conflicts_goes_to_a_merger(self):
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.commit(self.spec_wt, "export.csv", "mine\n", "Export to CSV")
+        self.run_ds("verify", "10", str(self.spec_wt))
+        self.run_ds("review", "10")
+        self.round_(1)
+        self.advance_main("export.csv", "theirs\n")
+        out = self.run_ds("review", "10")
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("conflicts with agent/local-spec-10-export in export.csv: a merger subagent", out.stderr)
+        self.assertEqual((self.spec_wt / "export.csv").read_text(), "mine\n")
+
+    def test_reviewed_refuses_a_head_with_new_commits_besides_base_merges(self):
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.run_ds("review", "10")
+        self.round_(1)
+        self.assertIn("review clean at round 1", self.run_ds("review", "10").stdout)
+        self.commit(self.spec_wt, "late.txt", "x\n", "Add a late change")
+        self.git(self.spec_wt, "push", "-q", "origin", "HEAD:agent/local-spec-10-export")
+        self.run_ds("verify", "10", str(self.spec_wt))
+        self.assertIn("is not a clean review", self.run_ds("reviewed", "10").stderr)
+
+    def test_the_fixer_brief_sets_the_cited_criterion_beside_its_finding(self):
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.run_ds("review", "10")
+        bug = {"kind": "bug", "path": "README", "line": 1, "finding": "The export ignores the filter.",
+               "fails": "Pick a filter, export twice: the second export holds every row.",
+               "criterion": "#11: The export holds only the filtered rows."}
+        self.round_(1, bug, self.RULE)
+        self.assertEqual(self.run_ds("review", "10").returncode, 0)
+        fix = (self.notes() / "review" / "round-1.fix.md").read_text()
+        self.assertIn("   Fails: Pick a filter, export twice: the second export holds every row.\n"
+                      "   Criterion: #11: The export holds only the filtered rows.", fix)
+        self.assertIn("1. `README:1`", fix)
+        self.assertNotIn("Criterion: spec #10", fix)
+        self.assertIn("each played twice in a row", fix)
+
     def test_review_reattaches_a_detached_spec_branch_before_pushing(self):
         self.run_ds("gate", "10", GATE)
         self.close_all()
@@ -3594,6 +3864,9 @@ class Boundaries(DispatcherCase):
         self.assertIn("checked: a.txt is in the change, under no rule doc", err)
         self.round_(1, checked=dict.fromkeys(["AGENTS.md", "CLAUDE.md", "CODING_STANDARDS.md", "GLOSSARY.md",
                                               "docs/services.md"], ["a.txt"]))
+        out = self.run_ds("review", "10")
+        self.assertIn("merged origin/main into agent/local-spec-10-export", out.stdout)
+        self.run_ds("verify", "10", str(self.spec_wt))
         out = self.run_ds("review", "10")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("review clean at round 1", out.stdout)

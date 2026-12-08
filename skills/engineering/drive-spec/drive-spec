@@ -15,7 +15,7 @@ import socket
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REF = re.compile(r"#(\d+)\b")
@@ -50,14 +50,67 @@ class Failed(Exception):
         self.code = code
 
 
+NETWORK_GIT = {"push", "fetch", "pull", "ls-remote"}
+TRANSIENT = re.compile(r"timed? ?out|timeout|\btls\b|ssl|gnutls|handshake|connection reset|reset by peer|"
+                       r"connection refused|refused to connect|econnreset|econnrefused|no such host", re.I)
+UNSENT = re.compile(r"connection refused|refused to connect|econnrefused|handshake|ssl_connect|no such host", re.I)
+WRITE_METHODS = {"POST", "PATCH", "PUT", "DELETE"}
+FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
+NETWORK_TRIES, NETWORK_TIMEOUT, NETWORK_BACKOFF = 3, 60, 2
+
+
+def git_verb(cmd):
+    args = cmd[1:]
+    while args and args[0] in ("-C", "-c"):
+        args = args[2:]
+    return args[0] if args else None
+
+
+def networked(cmd):
+    if cmd[:2] == ["gh", "api"]:
+        return True
+    return cmd[:1] == ["git"] and git_verb(cmd) in NETWORK_GIT
+
+
+def api_method(args):
+    for i, a in enumerate(args):
+        if a in ("-X", "--method") and i + 1 < len(args):
+            return args[i + 1].upper()
+        for flag in ("-X", "--method="):
+            if a.startswith(flag) and len(a) > len(flag):
+                return a[len(flag):].upper()
+    return None
+
+
+def writes(cmd):
+    if cmd[:1] == ["git"]:
+        return git_verb(cmd) == "push"
+    method = api_method(cmd[2:])
+    if method:
+        return method in WRITE_METHODS
+    return any(a in FIELD_FLAGS or a.startswith(tuple(f + "=" for f in FIELD_FLAGS if f.startswith("--")))
+               for a in cmd[2:])
+
+
 def sh(cmd):
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.SubprocessError) as e:
-        raise Failed(f"{cmd[0]}: {e}")
-    if out.returncode != 0:
-        raise Failed(f"{' '.join(cmd[:3])}: {out.stderr.strip() or f'exit {out.returncode}'}")
-    return out.stdout
+    tries = NETWORK_TRIES if networked(cmd) else 1
+    retryable = UNSENT if tries > 1 and writes(cmd) else TRANSIENT
+    for n in range(1, tries + 1):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=NETWORK_TIMEOUT if tries > 1 else 120)
+        except subprocess.TimeoutExpired as e:
+            if n < tries and retryable is TRANSIENT:
+                time.sleep(NETWORK_BACKOFF * 2 ** (n - 1))
+                continue
+            raise Failed(f"{cmd[0]}: {e}" + (f" ({n} tries)" if n > 1 else ""))
+        except (OSError, subprocess.SubprocessError) as e:
+            raise Failed(f"{cmd[0]}: {e}")
+        if out.returncode != 0 and n < tries and retryable.search(out.stderr or ""):
+            time.sleep(NETWORK_BACKOFF * 2 ** (n - 1))
+            continue
+        if out.returncode != 0:
+            raise Failed(f"{' '.join(cmd[:3])}: {out.stderr.strip() or f'exit {out.returncode}'}")
+        return out.stdout
 
 
 def json_lines(text):
@@ -1797,6 +1850,8 @@ DIRTY_PROMPT = ("You reported green, but {why}. `integrate` refuses a dirty work
                 "command after the gate, rewrote them: restore each to what HEAD holds and delete what it created; "
                 "or, if a change belongs in the slice, commit it and run the verify gate again, as {brief} says. "
                 "`git status --short` must print nothing. Then end with a fresh report block for the HEAD you leave.")
+LIMIT_PROMPT = ("Your last run stopped at the account's usage limit ({why}), which has now reset. Carry on from "
+                "where you stopped, as {brief} says, and end your response as it asks.")
 REPORT = re.compile(r"<report>(.*?)</report>\s*\Z", re.S)
 REPORT_TYPES = {"sha": str, "verdict": str, "verdictLine": str, "deviations": list, "unverified": list}
 
@@ -2025,6 +2080,113 @@ def died(log):
     return not any(e.get("type") == "result" for e in events[(inits[-1] if inits else 0):])
 
 
+# A usage or rate limit ends an agent's run with its error as the response. `build` waits for the reset, then resumes
+# the agent, rather than reading that response as a missing report: up to LIMIT_WAITS waits per slice, and never past
+# LIMIT_HOURS from the first, after which the slice halts naming the limit.
+LIMIT_WAITS = 4
+LIMIT_HOURS = 12
+LIMIT_BACKOFF_SECONDS = float(os.environ.get("DRIVE_SPEC_LIMIT_BACKOFF_SECONDS", 900))
+LIMIT_ERRORS = {"usage_limit_reached", "rate_limit_error", "rate_limit_exceeded", "rate_limit"}
+LIMIT_TEXT = re.compile(r"\bhit your .{0,40}?limit\b|\busage limit\b|\brate limit", re.I)
+LIMIT_RESETS = re.compile(r"\bresets (\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)]+)\)", re.I)
+
+
+def limit_marked(e):
+    """Whether a `result` or `assistant` event is an API error from a usage or rate limit."""
+    text = e.get("result") if e.get("type") == "result" else " ".join(
+        c.get("text") or "" for c in (e.get("message") or {}).get("content") or [] if isinstance(c, dict))
+    return (e.get("api_error_status") == 429 or e.get("error") in LIMIT_ERRORS
+            or e.get("api_error") in LIMIT_ERRORS or e.get("api_error_type") in LIMIT_ERRORS
+            or bool((e.get("is_error") or e.get("is_api_error_message")) and LIMIT_TEXT.search(str(text or ""))))
+
+
+def reset_of(text, hit):
+    """The time a `resets 1:50pm (Atlantic/Madeira)` line names: the first such time after `hit`, or None."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    m = LIMIT_RESETS.search(text or "")
+    if not m:
+        return None
+    try:
+        zone = ZoneInfo(m.group(4).strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    local = hit.astimezone(zone)
+    at = local.replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
+    return at if at > local else at + timedelta(days=1)
+
+
+def usage_limit(log):
+    """The usage or rate limit the agent's last run in its log ended on, or None: `why`, its error line; `hit`, when
+    the log was last written; `resets`, the reset time the stream names, None when it names none."""
+    events = stream(log)
+    inits = [i for i, e in enumerate(events) if e.get("type") == "system" and e.get("subtype") == "init"]
+    run_ = events[(inits[-1] if inits else 0):]
+    ends = [e for e in run_ if e.get("type") == "result"] or [e for e in run_ if e.get("type") == "assistant"]
+    if not ends or not limit_marked(ends[-1]):
+        return None
+    last = ends[-1]
+    why = last.get("result") if last.get("type") == "result" else " ".join(
+        c.get("text") or "" for c in (last.get("message") or {}).get("content") or [] if isinstance(c, dict))
+    why = " ".join(str(why or "").split()) or f"{last.get('api_error') or 'rate limited'} " \
+                                                 f"({last.get('api_error_status') or 429})"
+    hit = datetime.fromtimestamp(os.path.getmtime(log), timezone.utc)
+    resets = None
+    for e in run_:
+        for info in (e.get("rate_limit_info"), ((e.get("api_error_params") or {}).get("rate_limit_info"))):
+            at = (info or {}).get("resetsAt")
+            if (info or {}).get("status") == "rejected" and isinstance(at, (int, float)) and not isinstance(at, bool):
+                resets = datetime.fromtimestamp(at, timezone.utc)
+    return {"why": why, "hit": hit, "resets": resets or reset_of(why, hit)}
+
+
+def wait_out_limit(run, table, m, entry, limit, log):
+    """Record the wait for a limit the slice's agent hit, in its `agents` entry: `limit_until`, the reset it names,
+    else LIMIT_BACKOFF_SECONDS from when it hit; `limit_waits`, `limit_since` and `limit`, its error line. Halts the
+    slice instead, naming the limit, once it would be wait LIMIT_WAITS + 1 or end past LIMIT_HOURS from the first."""
+    role = entry.get("role", "implementer")
+    waits = entry.get("limit_waits") or 0
+    since = datetime.fromisoformat(entry.get("limit_since") or limit["hit"].isoformat())
+    resets = limit["resets"]
+    until = resets if resets and resets > limit["hit"] else limit["hit"] + timedelta(seconds=LIMIT_BACKOFF_SECONDS)
+    if waits >= LIMIT_WAITS:
+        return halt(run, table, m, f"its {role} hit a usage limit {waits + 1} times in a row: {limit['why']}; "
+                                   f"log {log}")
+    if until - since > timedelta(hours=LIMIT_HOURS):
+        return halt(run, table, m, f"its {role} hit a usage limit that resets {local_time(until)}, more than "
+                                   f"{LIMIT_HOURS} hours after its first wait: {limit['why']}; log {log}")
+    entry.update(limit_until=until.isoformat(), limit_waits=waits + 1, limit_since=since.isoformat(),
+                 limit=limit["why"])
+    write_agents(run, table)
+    print(f"limited #{m}: its {role} hit a usage limit ({limit['why']}); it resumes at {local_time(until)}, "
+          f"wait {waits + 1} of {LIMIT_WAITS}", flush=True)
+    return None
+
+
+def local_time(at):
+    return at.astimezone().isoformat(timespec="minutes")
+
+
+def limit_until(entry):
+    """When the usage limit the slice's agent waits out resets, from its `agents` entry; None with no wait."""
+    try:
+        return datetime.fromisoformat(entry["limit_until"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def resume_after_limit(run, m, entry):
+    """The agent's session resumed once its limit has reset, through `agentResume`, or launched afresh from its brief
+    with no session id; `limit_until` dropped, the wait count kept. Neither kind of report resume is spent."""
+    role, brief_path = entry.get("role", "implementer"), brief_path_of(run, m, entry)
+    prompt = LIMIT_PROMPT.format(why=entry.get("limit") or "a usage limit", brief=brief_path)
+    argv = agent_resume_argv(run, entry["session_id"]) if entry.get("session_id") else None
+    proc, _ = launch(run, m, role, run.root / f"issue-{m}", brief_path, argv, prompt if argv else None)
+    entry.pop("limit_until", None)
+    entry["pid"] = proc.pid
+    return proc
+
+
 def launch_implementer(run, spec, m, table, restarts=0):
     """`start` the slice, then its implementer agent, recorded in the `agents` map."""
     quietly(cmd_start, spec, m)
@@ -2158,7 +2320,7 @@ def cmd_build(spec, sequential, max_slices, wait=None):
         if inbox(run):
             return INBOX
         table = agents(run)
-        running = []
+        running, limited = [], []
         for key, entry in sorted(table.items(), key=lambda kv: kv[1].get("started_at") or ""):
             m, log = int(key), entry.get("log")
             if "report" in entry:
@@ -2170,6 +2332,24 @@ def cmd_build(spec, sequential, max_slices, wait=None):
                     entry["session_id"] = session_of(log)
                 continue
             entry["session_id"] = entry.get("session_id") or session_of(log)
+            until = limit_until(entry)
+            if until and datetime.now(timezone.utc) < until:
+                limited.append(m)
+                continue
+            if until:
+                procs[m] = resume_after_limit(run, m, entry)
+                write_agents(run, table)
+                role = entry.get("role", "implementer")
+                print(f"resumed #{m}: its usage limit has reset; {role} pid {procs[m].pid}", flush=True)
+                running.append(m)
+                continue
+            limit = usage_limit(log)
+            if limit:
+                code = wait_out_limit(run, table, m, entry, limit, log)
+                if code:
+                    return code
+                limited.append(m)
+                continue
             if entry.get("role") == "merger":
                 why = unresolved(run, m, entry)
                 if why:
@@ -2224,7 +2404,7 @@ def cmd_build(spec, sequential, max_slices, wait=None):
             write_agents(run, table)
             ask = True
             continue
-        if ask:
+        if ask and not limited:  # a usage limit holds the account: no new agent starts until it resets
             ask = False
             f = frontier(run, [int(k) for k in table], sequential, max_slices)
             if f["stop"] == "done":
@@ -2246,7 +2426,7 @@ def cmd_build(spec, sequential, max_slices, wait=None):
                 print(f"started #{m}: implementer pid {procs[m].pid}, log {log}", flush=True)
             if f["picks"]:
                 continue
-        if not running:
+        if not running and not limited:
             ask = True
             continue
         if run.current().get("agents") != table:
@@ -2256,8 +2436,14 @@ def cmd_build(spec, sequential, max_slices, wait=None):
             roles = {table.get(str(m), {}).get("role", "implementer") for m in running}
             role = roles.pop() if len(roles) == 1 else "agent"
             who = f"its {role} is" if len(running) == 1 else f"their {role}s are"
-            print(f"running {names}: {who} still at work after {wait:g} minutes; run this same command again to "
-                  "keep waiting", flush=True)
+            if running:
+                print(f"running {names}: {who} still at work after {wait:g} minutes; run this same command again to "
+                      "keep waiting", flush=True)
+            if limited:
+                at = min(limit_until(table[str(m)]) for m in limited)
+                print(f"waiting {', '.join(f'#{m}' for m in limited)}: a usage limit holds "
+                      f"{'its agent' if len(limited) == 1 else 'their agents'} until {local_time(at)}; run this same "
+                      "command again to keep waiting", flush=True)
             return PENDING
         beat.beat()
         time.sleep(max(POLL_SECONDS, 0.1))
@@ -2684,6 +2870,8 @@ def read_round(run, k, wt):
             elif not (SOURCE.fullmatch(source[0].strip()) or at_head(wt, head, source[0].strip())
                       or at_head(wt, base, source[0].strip())):
                 faults.append(f"finding {n}: {source[0].strip()} is no file, spec, slice or decisions.md")
+        if x.get("criterion") is not None and not isinstance(x["criterion"], str):
+            faults.append(f"finding {n}: `criterion` is not a string")
         if x["kind"] in ("bug", "pre-existing") and not str(x.get("fails") or "").strip():
             faults.append(f"finding {n}: a {x['kind']} finding says not how it fails (`fails`)")
         if x["kind"] == "pre-existing" and not (x.get("path") and at_head(wt, base, x["path"])):
@@ -2718,6 +2906,12 @@ def read_round(run, k, wt):
 def where(x):
     return f"`{x['path']}:{x['line']}`" if x.get("path") and x.get("line") else f"`{x['path']}`" if x.get("path") \
         else "(missing)"
+
+
+def criterion_of(x):
+    """The acceptance criterion a finding cites, when it is not already the rule it quotes."""
+    c = " ".join(str(x.get("criterion") or "").split())
+    return c if c and c != " ".join(str(x.get("rule") or "").split()) else None
 
 
 def to_fix(findings):
@@ -2890,7 +3084,9 @@ def cmd_review(spec):
         older = sum(1 for x in data["findings"] if x["kind"] == "pre-existing")
         calls = len(data["findings"]) - len(rules) - older
         calls_text = f"{calls} judgement call(s)" + (f" and {older} pre-existing bug(s)" if older else "")
-        if data["head"] == head and not rules:
+        if not rules and reviewed_at(wt, data["head"], head, run.base()):
+            print(take_base(run, plan), flush=True)
+            head = git(wt, "rev-parse", "HEAD")
             if not green(run, head, run_gate_of(run)):
                 run.status(step="review", state="running", summary=f"review clean at round {k}; the gate runs once "
                            "now", next=f"drive-spec verify {spec} {wt}", branch=plan["spec_branch"])
@@ -2911,6 +3107,7 @@ def cmd_review(spec):
                     raise Failed(stop, REFUSE)
                 findings = "\n".join(f"{n}. {where(x)}: {' '.join(x['finding'].split())}\n   "
                                      + (f"Rule: {x['rule']}" if x["kind"] == "rule" else f"Fails: {x['fails']}")
+                                     + (f"\n   Criterion: {x['criterion']}" if criterion_of(x) else "")
                                      for n, x in enumerate(rules, 1))
                 fix.write_text(fill("REVIEW-FIXER.md", {
                     "path": wt, "spec": spec, "repo": run.repo, "notes": run.notes, "k": k, "findings": findings,
@@ -2954,6 +3151,16 @@ def cmd_review(spec):
     return 0
 
 
+def reviewed_at(wt, reviewed, head, base):
+    """Whether `head` is the reviewed head, or it plus merges of origin/<base> only, as `take_base` makes."""
+    if reviewed == head:
+        return True
+    if subprocess.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", reviewed, head],
+                      capture_output=True).returncode:
+        return False
+    return not git(wt, "rev-list", "--no-merges", f"{reviewed}..{head}", f"^origin/{base}")
+
+
 def cmd_reviewed(spec, left):
     run = Run(spec)
     plan = checked_plan(run)
@@ -2966,7 +3173,7 @@ def cmd_reviewed(spec, left):
     if not ks or not round_file(run, ks[-1], "json").is_file():
         raise Failed(f"no finished review round: `drive-spec review {spec}`", REFUSE)
     last = read_round(run, ks[-1], wt)
-    if last["head"] != head or to_fix(last["findings"]):
+    if not reviewed_at(wt, last["head"], head, run.base()) or to_fix(last["findings"]):
         raise Failed(f"round {ks[-1]} is not a clean review of {head[:12]}: `drive-spec review {spec}`", REFUSE)
     kept = run.notes / "left.md"
     lines = judgement_calls(last, run.base()) + ([left.strip()] if left and left.strip() else [])
@@ -3035,14 +3242,14 @@ def cmd_confirm(spec, left):
     found = [(x, d) for x, d in found if d]
     unverified = [(x, listed(section(pr_body.get(x["number"]), "Unverified"))) for x in plan["slices"]]
     unverified = [(x, u) for x, u in unverified if u]
-    body = f"Closes #{spec}\n\n{slice_listing(plan)}\n\nVerification:\n" + "\n".join(verification) + "\n\n"
+    body = f"Refs #{spec}\n\n{slice_listing(plan)}\n\nVerification:\n" + "\n".join(verification) + "\n\n"
     body += ("Unverified:\n\n" + per_slice(unverified)) if unverified else "Unverified: none"
     body += "\n\n" + (("Deviations:\n\n" + per_slice(found)) if found else "Deviations: none")
     if left:
         body += "\n\nLeft from review:\n" + left.strip()
     gh("-X", "PATCH", f"repos/{run.repo}/pulls/{spec_pr['number']}", "-f", f"body={body}", "--silent")
     post_progress(run, plan, base, spec_pr)
-    summary = (f"spec PR #{spec_pr['number']} closes #{spec}; {len(found)} slice(s) with deviations, "
+    summary = (f"spec PR #{spec_pr['number']} Refs #{spec}; {len(found)} slice(s) with deviations, "
                f"{len(unverified)} with unverified behaviour")
     run.status(step="cleanup", state="running", summary=summary, next="drive-spec cleanup", pr_url=spec_pr["url"],
                branch=plan["spec_branch"])
@@ -3223,7 +3430,10 @@ def next_step(run, status):
         return step, (f"a {subagent(run, 'qa', 'QA')} with the prompt `{qa_prompt(pr)}`, "
                       f"then `drive-spec finish {spec} done`")
     if step == "build":
-        return step, f"`{build_command(spec, status)}`"
+        waits = [limit_until(e) for e in (status.get("agents") or {}).values() if isinstance(e, dict)]
+        waits = [at for at in waits if at and at > datetime.now(timezone.utc)]
+        held = f", which waits out a usage limit until {local_time(min(waits))}" if waits else ""
+        return step, f"`{build_command(spec, status)}`{held}"
     if step in STEP_COMMANDS:
         return step, f"`{STEP_COMMANDS[step].format(spec=spec)}`"
     return step or "resolve", f"`drive-spec gate {spec} '<verify>' --base <base>`"
