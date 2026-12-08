@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -417,10 +418,21 @@ class Run:
 
 
 CACHE_SKEW_SECONDS = 300
+SEARCH_LAG_SECONDS = 3600
 
 
 ISSUE_JQ = ("{number,title,body,state,pull_request,updated_at,labels: [.labels[].name], "
             "parent: ((.parent_issue_url // \"\") | split(\"/\") | last | tonumber? // null)}")
+
+
+def newest(issues):
+    """One copy per issue number, the most recently updated: search and the list can each hold an older copy."""
+    out = {}
+    for i in issues:
+        old = out.get(i["number"])
+        if not old or (old.get("updated_at") or "") <= (i.get("updated_at") or ""):
+            out[i["number"]] = i
+    return list(out.values())
 
 
 def fold_issues(spec, known, issues):
@@ -467,16 +479,25 @@ def write_issue_cache(cache, known, fetched_at):
 
 
 def spec_issues(run):
-    """Every issue whose body names the spec. The first call lists them all; later calls ask only for issues updated
-    since the last one (minus a margin for clock skew) and fold them into the cache (`issue_cache`). The list
-    endpoint's `since` is exact, unlike search, so an issue written seconds ago is still found."""
-    known, since = read_issue_cache(run)
-    begun = datetime.now(timezone.utc).timestamp() - CACHE_SKEW_SECONDS
-    query = f"repos/{run.repo}/issues?state=all&per_page=100" + (f"&since={since}" if since else "")
-    fold_issues(run.spec, known, json_lines(gh("--paginate", query, "--jq", f".[] | {ISSUE_JQ}")))
+    """Every issue whose body names the spec: the search endpoint's matches, plus every issue updated within the
+    search index's lag (`SEARCH_LAG_SECONDS`), listed exactly, so an issue written seconds ago is still found. Never a
+    scan of every issue: a large repo's full list outlasts the network timeout. A cached copy (`issue_cache`) newer
+    than the fetched one wins; one neither call returned and older than the lag no longer names the spec."""
+    known, _ = read_issue_cache(run)
+    begun = datetime.now(timezone.utc).timestamp()
+    since = datetime.fromtimestamp(begun - SEARCH_LAG_SECONDS, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    q = urllib.parse.quote(f'"#{run.spec}" in:body is:issue repo:{run.repo}')
+    found = json_lines(gh("--paginate", f"search/issues?q={q}&per_page=100", "--jq", f".items[] | {ISSUE_JQ}"))
+    found += json_lines(gh("--paginate", f"repos/{run.repo}/issues?state=all&per_page=100&since={since}",
+                           "--jq", f".[] | {ISSUE_JQ}"))
+    found = newest(found)
+    fetched = {i["number"] for i in found}
+    known = {n: i for n, i in known.items() if n in fetched or (i.get("updated_at") or "") >= since}
+    fold_issues(run.spec, known, found)
     cache = issue_cache(run)
     if cache:
-        write_issue_cache(cache, known, datetime.fromtimestamp(begun, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        stamp = datetime.fromtimestamp(begun - CACHE_SKEW_SECONDS, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        write_issue_cache(cache, known, stamp)
     return list(known.values())
 
 
