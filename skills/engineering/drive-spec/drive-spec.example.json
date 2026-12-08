@@ -7,6 +7,8 @@
   "maxReds": 3,
   "parallel": false,
   "maxSlices": 5,
+  "autoMerge": false,
+  "autoKinds": ["docs", "copy", "tests", "internal-tooling", "flagged-additive"],
   "cloudMaxParallel": 2,
   "worktreeRoot": ".claude/worktrees",
   "agent": ["claude", "-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "auto",
