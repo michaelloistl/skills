@@ -269,7 +269,7 @@ class StripTest(unittest.TestCase):
         a = v.App('block:a', None, [])
         a.read_runs = lambda: runs
         a.read_dispatch = lambda: list(rows)
-        a.fetch_plan = lambda spec, common: None
+        a.fetch_plan = lambda spec, common, forced=False: None
         a.fetch_pr = lambda url: None
         a.retick = a.tick
         return a

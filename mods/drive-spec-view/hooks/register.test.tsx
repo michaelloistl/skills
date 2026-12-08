@@ -112,7 +112,7 @@ test('shows the run this session drives, with its steps, slices and agent, and p
   await $.command.run(CMD('follow'))
   await until(() => planned.length > 0 && Boolean(lines.at(-1)?.includes('#10')))
 
-  expect(planned[0]).toEqual(['/home/.claude/skills/drive-spec/drive-spec', 'plan', '10', '--json'])
+  expect(planned[0]?.slice(0, 4)).toEqual(['/home/.claude/skills/drive-spec/drive-spec', 'plan', '10', '--json'])
   expect(lines.at(-1)).toBe('drive-spec #10 · running · build 6/11 · 1/3 landed')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -235,6 +235,53 @@ test('does not open the pane on its own in a Rex pane, but still sets the status
   await until(() => Boolean(lines.at(-1)?.includes('drive-spec #10')))
   expect(lines.at(-1)).toContain('drive-spec #10')
   expect(opens).toBe(0)
+})
+
+test('with the pane closed the plan comes from plan.json alone; open, a tick reads it through --max-age', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'drive-spec-view' } }))
+  let panes: UiPane[] = []
+  on('ui.panes', () => ({ value: panes }))
+  const lines: (string | undefined)[] = []
+  on('ui.status', (_, e) => {
+    lines.push(e.text)
+    return { value: undefined }
+  })
+  const clock = mock.clock(on, { now: NOW })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('session.id', () => ({ value: 'other-session' }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home' : undefined }))
+  on('fs.exists', (_, e) => ({ value: e.path === STATUS || e.path === '/home/.claude/skills/drive-spec/drive-spec' }))
+  on('fs.list', () => ({ value: [{ name: 'spec-10.json', kind: 'file' as const, size: 1, mtimeMs: NOW, isLink: false }] }))
+  on('fs.stat', () => ({ value: { kind: 'file' as const, size: 0, mtimeMs: NOW, isLink: false } }))
+  const kept = { ...PLAN, slices: PLAN.slices.map(s => ({ ...s, state: 'todo' })) }
+  const files: Record<string, string> = {
+    ...FILES, [`${COMMON}/drive-spec/spec-10/plan.json`]: JSON.stringify({ at: NOW / 1000 - 600, plan: kept }),
+  }
+  on('fs.read', (_, e) => {
+    const text = files[e.path]
+    if (text === undefined) throw new Error('ENOENT')
+    return { value: text }
+  })
+  const planned: (readonly string[])[] = []
+  on('process.run', (_, e) => {
+    if (e.argv[0] !== 'git') planned.push(e.argv)
+    const stdout = e.argv[0] === 'git' ? `${COMMON}\n` : JSON.stringify(PLAN)
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await until(() => Boolean(lines.at(-1)?.includes('#10')))
+  // #11 is landed in landed.jsonl though plan.json still has it todo.
+  expect(lines.at(-1)).toBe('drive-spec #10 · running · build 6/11 · 1/3 landed')
+  await clock.advance(2_000)
+  await clock.advance(2_000)
+  expect(planned).toEqual([])
+
+  panes = [{ id: 'drive-spec-view', title: 'drive-spec', isShown: true, isFocused: false, isPlaced: true }]
+  await clock.advance(2_000)
+  await until(() => planned.length > 0)
+  expect(planned[0]).toEqual(['/home/.claude/skills/drive-spec/drive-spec', 'plan', '10', '--json', '--max-age', '60'])
 })
 
 describe('which run', () => {

@@ -840,6 +840,7 @@ class App:
         self.prs, self.prs_loading = {}, set()  # spec PR url: {'pr', 'at', 'failed'}
         self.last_plan, self.last_dispatch = 0.0, 0.0
         self.plan_failed = False
+        self.plan_forced = False
         self.pick_open = False  # the picker opened with s
         self.log_choice = []  # slices `l` asks between, while it asks
         self.model = {'spec': None, 'status': None, 'plan': None, 'slices': [], 'picker': [], 'picking': False,
@@ -902,7 +903,8 @@ class App:
         repos = [a for d in dirs for a in ('--repo', d)] if len(dirs) > 1 else []
         return json.loads(run([sys.executable, script, *repos, 'status', '--json'], cwd=dirs[0], timeout=30))
 
-    def fetch_plan(self, spec, common):
+    def fetch_plan(self, spec, common, forced=False):
+        """`drive-spec plan`: through `--max-age`, which other views and a running build share, unless forced."""
         script = find_skill('drive-spec')
         if not script or spec in self.plans_loading:
             return
@@ -914,7 +916,8 @@ class App:
         def work():
             plan, error = None, None
             try:
-                plan = json.loads(run([sys.executable, script, 'plan', str(spec), '--json'],
+                shared = [] if forced else ['--max-age', str(PLAN_S)]
+                plan = json.loads(run([sys.executable, script, 'plan', str(spec), '--json', *shared],
                                       cwd=repo_root(common), timeout=PLAN_TIMEOUT_S))
             except (RuntimeError, ValueError) as err:
                 error = f'plan: {err}'
@@ -995,7 +998,8 @@ class App:
             self.fetch_pr(url)
         if due:
             self.plan_for = spec
-            self.fetch_plan(spec, common)
+            forced, self.plan_forced = self.plan_forced, False
+            self.fetch_plan(spec, common, forced)
         if r:
             notes = os.path.join(common, 'drive-spec', f'spec-{spec}')
             slices = board_slices(self.model['plan'], r, notes if os.path.isdir(notes) else None, now)
@@ -1081,7 +1085,7 @@ class App:
 
     def refresh(self):
         self.last_plan, self.last_dispatch = 0.0, 0.0
-        self.plan_for = None
+        self.plan_for, self.plan_forced = None, True
 
         def work():
             try:

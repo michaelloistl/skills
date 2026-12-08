@@ -120,8 +120,8 @@ export function boardSlices(plan: Plan | undefined, agents: Map<number, AgentVie
   const out: SliceView[] = slices.map(s => {
     const agent = left.get(s.number)
     left.delete(s.number)
-    const state = sliceState(s, agent)
     const at = landed.get(s.number)
+    const state = at !== undefined && !agent ? 'landed' : sliceState(s, agent)
     return {
       number: s.number, title: s.title ?? '', state,
       waitingOn: state === 'todo' ? (s.blockers ?? []).filter(b => !closed.has(b)) : [],
@@ -249,17 +249,34 @@ async function agentViews($: EngineInterface, status: Status, now: number): Prom
   return out
 }
 
-/** The plan, read every minute; once all its slices close it cannot change, so it is read once more only on refresh. */
-async function planOf($: EngineInterface, spec: number, repoDir: string, nowMs: number, force: boolean):
-  Promise<Plan | undefined> {
+/** The plan the run's notes keep in `plan.json`, written by `drive-spec plan` and by `build` at each frontier. */
+async function keptPlan($: EngineInterface, common: string, spec: number): Promise<{ plan: Plan; at: number } | undefined> {
+  try {
+    const kept = JSON.parse((await readText($, `${common}/drive-spec/spec-${spec}/plan.json`)) ?? '')
+    return kept?.plan && typeof kept.at === 'number' ? { plan: kept.plan as Plan, at: kept.at * 1000 } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The plan: from `plan.json` alone while the pane is closed, so the status line costs no GitHub call. With the pane
+ * open, `drive-spec plan --max-age` every minute, which other sessions' reads and a running build share; once all
+ * its slices close it cannot change, so it is read once more only on refresh, which reads the tracker afresh. */
+async function planOf($: EngineInterface, spec: number, common: string, nowMs: number, isShown: boolean,
+  force: boolean): Promise<Plan | undefined> {
+  const kept = await keptPlan($, common, spec)
   const last = plans.get(spec)
-  const isSettled = last?.plan?.slices?.length && last.plan.slices.every(s => s.state === 'closed') && !last.failed
+  const best = kept && (!last?.plan || kept.at >= last.at) ? kept.plan : last?.plan
+  if (!isShown && !force) return best
+  const isSettled = best?.slices?.length && best.slices.every(s => s.state === 'closed') && !last?.failed
   const due = !last || force || (!isSettled && nowMs - last.at > (last.failed ? PLAN_RETRY_MS : PLAN_MS))
-  if (!due) return last?.plan
+  if (!due) return best
   const path = await findScript($)
-  if (!path) return last?.plan
+  if (!path) return best
   plans.set(spec, { ...last, at: nowMs, failed: false })
-  const r = await $.process.run([path, 'plan', String(spec), '--json'], { cwd: repoDir, timeoutMs: 5 * 60_000 })
+  const args = force ? [] : ['--max-age', String(PLAN_MS / 1000)]
+  const r = await $.process.run([path, 'plan', String(spec), '--json', ...args],
+    { cwd: common.replace(/\/\.git$/, ''), timeoutMs: 5 * 60_000 })
   try {
     if (r.exitCode !== 0) throw new Error()
     const plan = JSON.parse(r.stdout) as Plan
@@ -267,7 +284,7 @@ async function planOf($: EngineInterface, spec: number, repoDir: string, nowMs: 
     return plan
   } catch {
     plans.set(spec, { ...last, at: nowMs, failed: true })
-    return last?.plan
+    return best
   }
 }
 
@@ -324,9 +341,8 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
       setStatus($, undefined)
       return
     }
-    const repoDir = common.replace(/\/\.git$/, '')
     const [plan, agents, landedText] = await Promise.all([
-      planOf($, spec, repoDir, nowMs, forcePlan),
+      planOf($, spec, common, nowMs, forcePlan || (await isOpen($)), forcePlan),
       agentViews($, status, now),
       readText($, `${common}/drive-spec/spec-${spec}/landed.jsonl`),
     ])
@@ -381,7 +397,7 @@ export const register: Register = on => {
     })
     lastStatus = null
     void refresh($)
-    // The status line follows the run whether or not the pane is open: the status file is cheap to read.
+    // The status line follows the run whether or not the pane is open: it reads local files only.
     $.clock.every(STATUS_MS, () => void refresh($))
     return next(e)
   })
