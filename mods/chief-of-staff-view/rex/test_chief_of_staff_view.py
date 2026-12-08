@@ -155,6 +155,47 @@ class GroupTest(unittest.TestCase):
                          ('close', 'PR #596 merged but #576 is still open: check it, then close it'))
         self.assertEqual(items[577]['phase'], 'yours')  # a merged PR it only mentions doesn't close it
 
+    def test_a_pr_reffing_an_issue_joins_it_and_a_merge_puts_it_to_close(self):
+        pr = v.parse_gh({'number': 4588, 'state': 'closed', 'body': 'Refs #4574\n\nSee #12',
+                         'pull_request': {'merged_at': iso(NOW)}})
+        self.assertEqual((pr['closes'], pr['refs']), ([], [4574]))
+        items = self.items([agent('a', 'Fix #4574')], [gh(4574), pr])
+        self.assertEqual([p['n'] for p in items[4574]['prs']], [4588])
+        self.assertEqual((items[4574]['phase'], items[4574]['ask']),
+                         ('close', 'PR #4588 merged but #4574 is still open: check it, then close it'))
+        draft = dict(pr, state='draft')
+        self.assertEqual(self.items([agent('a', 'Fix #4574')], [gh(4574), draft])[4574]['ask'],
+                         'PR #4588 draft: review and merge')
+
+    def test_cross_referencing_prs_that_close_or_ref_an_issue_come_in_one_graphql_read(self):
+        def node(n, body, state='OPEN', repo='o/r', **kw):
+            return {'source': {'number': n, 'title': f't {n}', 'body': body, 'state': state, 'isDraft': False,
+                               'mergeable': 'MERGEABLE', 'url': f'u{n}', 'repository': {'nameWithOwner': repo},
+                               **kw}}
+        answer = {'data': {'repository': {
+            'i4574': {'timelineItems': {'nodes': [
+                node(4588, 'Refs #4574', 'MERGED'), node(4590, 'Like #4574, but faster'),
+                node(4591, 'Refs #4574', repo='o/other'), {'source': {}}]}},
+            'i576': {'timelineItems': {'nodes': [node(596, 'Closes #576', isDraft=True, mergeable='CONFLICTING')]}},
+        }}}
+        calls = []
+
+        def run(cmd, **_):
+            calls.append(cmd)
+            return json.dumps(answer)
+        old, v.dsv.run = v.dsv.run, run
+        try:
+            prs = {p['n']: p for p in v.linked_prs('o/r', [4574, 576])}
+        finally:
+            v.dsv.run = old
+        self.assertEqual(len(calls), 1)
+        query = next(c for c in calls[0] if c.startswith('query='))
+        self.assertIn('i4574: issue(number: 4574)', query)
+        self.assertIn('i576: issue(number: 576)', query)
+        self.assertEqual(set(prs), {4588, 596})  # 4590 only mentions it; 4591 is another repo's
+        self.assertEqual((prs[4588]['state'], prs[4588]['refs']), ('merged', [4574]))
+        self.assertEqual((prs[596]['state'], prs[596]['closes'], prs[596]['conflict']), ('draft', [576], True))
+
     def test_a_linear_keys_issue_is_the_one_its_bot_comment_links_back_from(self):
         calls = []
 

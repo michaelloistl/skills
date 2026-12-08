@@ -43,6 +43,8 @@ REF = re.compile(r'(?:#|\bPR\s*#?|\bspec\s*#?|\bissue\s*#?)(\d+)\b', re.I)
 LINEAR_KEY = re.compile(r'\b([A-Z][A-Z0-9]{1,9}-\d+)\b')  # a Linear issue's key, like FOL-1428
 LINEAR_S = 10 * 60  # a key with no synced GitHub issue yet is looked up again after this
 CLOSES = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)', re.I)
+REFS = re.compile(r'\b(?:refs?|references?)\s+#(\d+)', re.I)  # a repo that closes issues by hand: `Refs #4574`
+LINKED_BATCH = 50  # issues per GraphQL read of their cross-referencing PRs
 ACTIVE = ('running', 'waiting')
 
 # ── data ────────────────────────────────────────────────────────────────────
@@ -450,7 +452,7 @@ def linear_due(entry, now):
 
 def parse_gh(j, subs=(), pull=None):
     """An issue or PR from `gh api repos/<repo>/issues/<n>`: kind, state (open, draft, merged, closed), the issues
-    a PR's body closes, the Linear keys its title and body name, and an issue's sub-issues. `pull`, an open PR's `…/pulls/<n>`, says whether it conflicts
+    a PR's body closes, the ones it refs (`Refs #n`), the Linear keys its title and body name, and an issue's sub-issues. `pull`, an open PR's `…/pulls/<n>`, says whether it conflicts
     with its base."""
     pr = j.get('pull_request')
     state = 'merged' if pr and pr.get('merged_at') else j.get('state') or '?'
@@ -458,10 +460,62 @@ def parse_gh(j, subs=(), pull=None):
         state = 'draft'
     return {'n': j['number'], 'title': j.get('title') or '', 'kind': 'pr' if pr else 'issue', 'state': state,
             'closes': [int(x) for x in CLOSES.findall(j.get('body') or '')] if pr else [],
+            'refs': [int(x) for x in REFS.findall(j.get('body') or '')] if pr else [],
             'linear': list(dict.fromkeys(LINEAR_KEY.findall(f"{j.get('title') or ''}\n{j.get('body') or ''}")))
             if pr else [],
             'subs': [{'n': x['number'], 'state': x.get('state') or '?', 'title': x.get('title') or ''} for x in subs],
             'url': j.get('html_url'), 'conflict': (pull or {}).get('mergeable_state') == 'dirty'}
+
+
+def parse_linked_pr(node):
+    """A PR from a GraphQL `PullRequest` node, in `parse_gh`'s shape."""
+    state = 'merged' if node.get('state') == 'MERGED' else (node.get('state') or '?').lower()
+    if state == 'open' and node.get('isDraft'):
+        state = 'draft'
+    body = node.get('body') or ''
+    return {'n': node['number'], 'title': node.get('title') or '', 'kind': 'pr', 'state': state,
+            'closes': [int(x) for x in CLOSES.findall(body)], 'refs': [int(x) for x in REFS.findall(body)],
+            'linear': list(dict.fromkeys(LINEAR_KEY.findall(f"{node.get('title') or ''}\n{body}"))),
+            'subs': [], 'url': node.get('url'), 'conflict': node.get('mergeable') == 'CONFLICTING'}
+
+
+def parse_linked(data, repo):
+    """The PRs in `repo` that each issue's timeline says cross-reference it and whose body closes or refs it, from
+    `linked_prs`' GraphQL answer. A PR that only mentions the issue doesn't count."""
+    out = []
+    for alias, issue in ((((data or {}).get('data') or {}).get('repository')) or {}).items():
+        if not issue or not alias.startswith('i'):
+            continue
+        n = int(alias[1:])
+        for node in ((issue.get('timelineItems') or {}).get('nodes')) or []:
+            src = (node or {}).get('source') or {}
+            if 'number' not in src or ((src.get('repository') or {}).get('nameWithOwner') or '').lower() != \
+                    repo.lower():
+                continue
+            pr = parse_linked_pr(src)
+            if n in pr['closes'] or n in pr['refs']:
+                out.append(pr)
+    return list({p['n']: p for p in out}.values())
+
+
+def linked_prs(repo, issues):
+    """The PRs that close or ref any of `issues`, from their timelines' cross-references: one GraphQL read per
+    50 issues. [] when gh fails."""
+    owner, name = repo.split('/', 1)
+    pr = 'number title body state isDraft mergeable url repository { nameWithOwner }'
+    out = []
+    for i in range(0, len(issues), LINKED_BATCH):
+        fields = ' '.join(f'i{n}: issue(number: {n}) {{ timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 50) '
+                          f'{{ nodes {{ ... on CrossReferencedEvent {{ source {{ ... on PullRequest {{ {pr} }} }} }} }} }} }}'
+                          for n in issues[i:i + LINKED_BATCH])
+        query = f'query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}'
+        try:
+            data = json.loads(dsv.run(['gh', 'api', 'graphql', '-f', f'query={query}', '-F', f'owner={owner}',
+                                       '-F', f'name={name}'], timeout=30))
+        except (RuntimeError, ValueError):
+            continue
+        out += parse_linked(data, repo)
+    return out
 
 
 def find_linear(repo, key):
@@ -496,13 +550,15 @@ def gh_due(entry, now):
 
 
 def pr_homes(gh, linear=None):
-    """Each PR's issue: the first its body closes, else the GitHub issue synced with the first Linear key its title
-    or body names (on-vantage's PRs name the key, `FOL-2272.`, and leave closing to a person)."""
+    """Each PR's issue: the first its body closes, else the first it refs (`Refs #n`), else the GitHub issue synced
+    with the first Linear key its title or body names (on-vantage's PRs ref the issue or name the key, `FOL-2272.`,
+    and leave closing to a person)."""
     out = {}
     for n, g in gh.items():
         if not g or g['kind'] != 'pr':
             continue
-        home = g['closes'][0] if g['closes'] else \
+        refs = g['closes'] or g.get('refs') or []
+        home = refs[0] if refs else \
             next(((linear or {}).get(k) for k in g.get('linear', []) if (linear or {}).get(k)), None)
         if home and home != n:
             out[n] = home
@@ -512,7 +568,7 @@ def pr_homes(gh, linear=None):
 def build_items(agents, gh, runs, session_id, now, linear=None):
     """One item per issue the session's agents name, newest activity first.
 
-    A PR whose body closes an issue, or names its Linear key, joins that issue. Agents naming no number go to one `other` item. An item's
+    A PR whose body closes or refs an issue, or names its Linear key, joins that issue. Agents naming no number go to one `other` item. An item's
     `phase` is `working` while an agent or its drive-spec run runs, `yours` while it waits on the user (a run's
     question, an open PR, or an open issue nothing works on), `close` while its issue is open after its own PR merged,
     else `done`.
@@ -528,7 +584,7 @@ def build_items(agents, gh, runs, session_id, now, linear=None):
     out = []
     for key, it in items.items():
         g = gh.get(key) if key != 'other' else None
-        own = {n for n, k in home.items() if k == key}  # the PRs that close it or name its Linear key
+        own = {n for n, k in home.items() if k == key}  # the PRs that close or ref it or name its Linear key
         prs = [gh[n] for n in sorted(it['refs'] | own) if gh.get(n) and gh[n]['kind'] == 'pr' and n != key]
         prs.sort(key=lambda p: (p['n'] in own, p['n']))  # its own PRs last, so the card shows the latest of them
         started = min(a['started'] for a in it['agents'])
@@ -893,8 +949,9 @@ class App:
                 self.common, self.repo, self.selected, self.scroll = '', None, FIRST, 0
 
     def fetch_gh(self, nums, keys=()):
-        """Reads each due number's issue or PR, and a PR's closed issue, with gh; off the tick thread. First it
-        finds the GitHub issue each due Linear key is synced with."""
+        """Reads each due number's issue or PR, and a PR's closed or reffed issue, with gh; off the tick thread.
+        First it finds the GitHub issue each due Linear key is synced with. Each round's issues bring the PRs that
+        close or ref them, in one GraphQL read."""
         if self.gh_loading or not (nums or keys):
             return
         self.gh_loading = True
@@ -913,14 +970,19 @@ class App:
                             if n is not False:  # False: the search failed; look again next tick
                                 self.linear[k] = {'n': n, 'at': time.time()}
                         todo += [n for n in found if n and n not in todo and gh_due(self.gh.get(n), time.time())]
-                while todo:  # a round of parallel reads, then the issues those PRs close
+                while todo:  # a round of parallel reads, then the issues those PRs close or ref
                     with ThreadPoolExecutor(GH_WORKERS) as pool:
                         got = list(pool.map(self.read_gh, todo))
+                    issues = [g['n'] for g in got if g and g['kind'] == 'issue']
+                    linked = linked_prs(self.repo, issues) if issues else []
                     with self.lock:
                         for n, g in zip(todo, got):
                             old = (self.gh.get(n) or {}).get('gh')
                             self.gh[n] = {'gh': g or old, 'at': time.time(), 'failed': g is None}
-                        todo = sorted({c for g in got if g for c in g['closes'] if c not in self.gh})
+                        for p in linked:
+                            if p['n'] not in todo:
+                                self.gh[p['n']] = {'gh': p, 'at': time.time(), 'failed': False}
+                        todo = sorted({c for g in got if g for c in g['closes'] + g['refs'] if c not in self.gh})
                     self.wake()
             except RuntimeError as err:
                 self.say(f'gh: {err}')
