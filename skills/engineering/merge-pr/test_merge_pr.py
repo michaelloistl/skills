@@ -52,18 +52,62 @@ def sha(ref):
     return out.stdout.strip() or None
 
 
+def files(p):
+    if "files" in st:
+        return st["files"]
+    out = subprocess.run(["git", "--git-dir", origin, "diff", "--numstat", "-z", "-M", f"{p['base']}...{p['head']}"],
+                         capture_output=True, text=True, check=True).stdout.split("\0")
+    rows, i = [], 0
+    while i < len(out) - 1:
+        add, dele, name = out[i].split("\t")
+        prev = None
+        if not name:
+            prev, name, i = out[i + 1], out[i + 2], i + 2
+        row = {"filename": name, "additions": int(add) if add != "-" else 0,
+               "deletions": int(dele) if dele != "-" else 0, "status": "renamed" if prev else "modified"}
+        if prev:
+            row["previous_filename"] = prev
+        rows.append(row)
+        i += 1
+    return rows
+
+
+def commits(p):
+    if "commits" in st:
+        return st["commits"]
+    log = subprocess.run(["git", "--git-dir", origin, "log", "--format=%H %ae", f"{p['base']}..{p['head']}"],
+                         capture_output=True, text=True, check=True).stdout.split()
+    logins = st.get("logins", {"t@t": "owner"})
+    return [{"sha": h, "author": {"login": logins[e]} if e in logins else None} for h, e in zip(log[::2], log[1::2])]
+
+
 def pull(p):
     return {"number": p["number"], "state": p["state"], "draft": p.get("draft", True), "title": p["title"],
-            "body": p["body"], "merged_at": None, "user": {"login": "owner"},
+            "body": p["body"], "merged_at": None, "user": {"login": p.get("user", "owner")},
             "html_url": f"https://github.com/acme/app/pull/{p['number']}",
             "base": {"ref": p["base"]}, "head": {"ref": p["head"], "sha": sha(p["head"])}}
 
 
 out = None
-if method == "GET" and parts == []:
+if endpoint == "user":
+    out = {"login": st.get("user", "owner")}
+elif method == "GET" and parts == []:
     out = {"default_branch": "main"}
 elif parts[:1] == ["pulls"] and len(parts) == 2 and method == "GET":
     out = pull(st["pulls"][parts[1]])
+elif parts[:1] == ["pulls"] and parts[2:] == ["files"]:
+    out = files(st["pulls"][parts[1]])
+elif parts[:1] == ["pulls"] and parts[2:] == ["commits"]:
+    out = commits(st["pulls"][parts[1]])
+elif parts[:2] == ["rules", "branches"]:
+    out = st.get("rules", [])
+elif parts[:1] == ["branches"] and len(parts) == 2:
+    out = {"name": parts[1], "protected": parts[1] in st.get("protection", {})}
+elif parts[:1] == ["branches"] and parts[2:] == ["protection"]:
+    prot = st.get("protection", {}).get(parts[1]) or die("HTTP 404 Branch not protected")
+    if prot == "forbidden":
+        die("HTTP 403 Resource not accessible by integration")
+    out = prot
 elif parts[:1] == ["pulls"] and parts[2:] == ["merge"]:
     st["merged"].append(parts[1])
 elif len(parts) == 2 and parts[0] == "issues" and method == "GET":
@@ -370,6 +414,208 @@ class Check(Cli):
         out = self.run_cli("check", str(PR))
         self.assertEqual(out.returncode, 2)
         self.assertIn("targets main, not develop", out.stderr)
+
+
+class Rules(Cli):
+    """The fixed rules that force `human` before the classifier runs."""
+
+    def change(self, files, message="Change", email=None):
+        """Commit `files` ({path: text, or None to delete, or (old, new) to rename}) on the PR branch and push."""
+        self.git(self.repo, "checkout", "-q", "agent/docs")
+        for path, text in files.items():
+            if isinstance(text, tuple):
+                (self.repo / text[1]).parent.mkdir(parents=True, exist_ok=True)
+                self.git(self.repo, "mv", text[0], text[1])
+            elif text is None:
+                self.git(self.repo, "rm", "-q", path)
+            else:
+                (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / path).write_text(text)
+                self.git(self.repo, "add", path)
+        env = dict(self.env, GIT_AUTHOR_EMAIL=email) if email else self.env
+        subprocess.run(["git", "commit", "-q", "-m", message], cwd=self.repo, env=env, check=True)
+        self.head = self.git(self.repo, "rev-parse", "HEAD")
+        self.git(self.repo, "push", "-q", "origin", "agent/docs")
+        self.git(self.repo, "checkout", "-q", "main")
+
+    def human(self, *reasons):
+        self.all_green()
+        out = self.check()
+        self.assertEqual(out.splitlines()[0], "human", out)
+        self.assertNotIn("classify", out)
+        [c] = self.gate_comments()
+        self.assertIn("tier=human", c["body"])
+        for reason in reasons:
+            self.assertIn(reason, out)
+            self.assertIn(reason, c["body"])
+        self.assertEqual(self.state["pr_labels"][str(PR)], ["merge-gate:human"])
+        decided = self.decide({"tier": "auto", "kind": "docs", "reason": "r"})
+        self.assertEqual(decided.returncode, 2, "a rule's human is not open to the classifier")
+        return out
+
+    def classifies(self):
+        self.all_green()
+        out = self.check()
+        self.assertEqual(out.splitlines()[0], "classify", out)
+        self.assertEqual(self.gate_comments(), [])
+
+    # trusted authors
+
+    def test_trusted_authors_default_to_the_gh_user(self):
+        self.classifies()
+
+    def test_an_untrusted_pr_author_is_human(self):
+        self.state["pulls"][str(PR)]["user"] = "stranger"
+        self.save()
+        self.human("authors: PR author `stranger` is not a trusted author")
+
+    def test_an_untrusted_commit_author_is_human(self):
+        self.state["logins"] = {"t@t": "owner", "x@x": "stranger"}
+        self.save()
+        self.change({"docs.md": "More.\n"}, email="x@x")
+        self.human("authors: commit", "by `stranger` is not a trusted author")
+
+    def test_a_commit_author_with_no_account_is_human(self):
+        self.change({"docs.md": "More.\n"}, email="nobody@x")
+        self.human("authors: commit", "has no GitHub account")
+
+    def test_trusted_authors_come_from_config(self):
+        self.state["pulls"][str(PR)]["user"] = "agent-bot"
+        self.state["logins"] = {"t@t": "owner", "b@b": "agent-bot"}
+        self.save()
+        self.change({"docs.md": "More.\n"}, email="b@b")
+        self.config(trustedAuthors=["owner", "agent-bot"])
+        self.classifies()
+
+    def test_the_gh_user_is_not_trusted_once_config_names_others(self):
+        self.config(trustedAuthors=["agent-bot"])
+        self.human("authors: PR author `owner` is not a trusted author")
+
+    def test_more_commits_than_github_lists_is_human(self):
+        self.state["commits"] = [{"sha": f"{n:040x}", "author": {"login": "owner"}} for n in range(250)]
+        self.save()
+        self.human("authors: 250 commits or more")
+
+    # human paths
+
+    def test_each_built_in_human_path_is_human(self):
+        paths = (".github/workflows/ci.yml", ".claude/drive-spec.json", ".claude/settings.json",
+                     "CLAUDE.md", "AGENTS.md", "pkg/AGENTS.md", "package.json", "web/package-lock.json",
+                     "yarn.lock", "pnpm-lock.yaml", "Gemfile", "Gemfile.lock", "pyproject.toml",
+                     "requirements.txt", "poetry.lock", "uv.lock", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock",
+                     "Package.swift", "Package.resolved", "composer.json", "db/migrate/20300101_add.rb",
+                     "app/migrations/0002_x.py", "db/schema.rb", "db/structure.sql", "prisma/schema.prisma")
+        for path in paths:
+            self.change({path: "x\n"})
+        out = self.human("paths: ")
+        line = next(x for x in out.splitlines() if x.startswith("- paths: "))
+        for path in paths:
+            self.assertIn(f"`{path}`", line)
+
+    def test_a_deleted_human_path_is_human(self):
+        self.git(self.repo, "checkout", "-q", "agent/docs")
+        self.commit("AGENTS.md", "Rules.\n", "Add AGENTS")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.git(self.repo, "merge", "-q", "agent/docs")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.change({"AGENTS.md": None})
+        self.human("paths: `AGENTS.md`")
+
+    def test_a_file_renamed_out_of_a_human_path_is_human(self):
+        self.git(self.repo, "checkout", "-q", "main")
+        self.commit("CLAUDE.md", "Rules for agents, long enough to count as a rename.\n", "Add CLAUDE")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "checkout", "-q", "agent/docs")
+        self.git(self.repo, "merge", "-q", "main")
+        self.git(self.repo, "push", "-q", "origin", "agent/docs")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.change({"CLAUDE.md": ("CLAUDE.md", "notes/agents.md")})
+        self.human("paths: `CLAUDE.md`")
+
+    def test_a_look_alike_path_is_not_human(self):
+        self.change({"docs/package.json.md": "x\n", "src/CLAUDE.md.bak": "x\n", "my.claude/x": "x\n",
+                     "workflows/ci.yml": "x\n"})
+        self.classifies()
+
+    def test_configured_human_paths_add_to_the_built_ins(self):
+        self.config(humanPaths=["app/billing/", "*.tf", "config/deploy.yml"])
+        self.change({"app/billing/charge.rb": "x\n", "infra/main.tf": "x\n", "config/deploy.yml": "x\n",
+                     "CLAUDE.md": "x\n"})
+        self.human("`app/billing/charge.rb` matches `app/billing/`", "`infra/main.tf` matches `*.tf`",
+                   "`config/deploy.yml` matches `config/deploy.yml`", "`CLAUDE.md`")
+
+    def test_configured_human_paths_do_not_touch_other_files(self):
+        self.config(humanPaths=["app/billing/"])
+        self.change({"app/billing.md": "x\n"})
+        self.classifies()
+
+    def test_more_files_than_github_lists_is_human(self):
+        self.state["files"] = [{"filename": f"f{n}.md", "additions": 0, "deletions": 0} for n in range(3000)]
+        self.save()
+        self.human("paths: 3000 files or more")
+
+    # size cap
+
+    def test_over_the_line_cap_is_human(self):
+        self.change({"big.py": "x\n" * 400})
+        self.human("size: 401 changed lines")
+
+    def test_at_the_line_cap_classifies(self):
+        self.change({"big.py": "x\n" * 399})
+        self.classifies()
+
+    def test_tests_and_lockfiles_are_not_counted(self):
+        self.change({"test_big.py": "x\n" * 500, "tests/a.rb": "x\n" * 500, "spec/b_spec.rb": "x\n" * 500,
+                     "web/c.test.ts": "x\n" * 500, "go_test.go": "x\n" * 500})
+        self.classifies()
+
+    def test_lockfiles_are_not_counted_but_still_human_paths(self):
+        self.change({"yarn.lock": "x\n" * 900})
+        body = self.human("paths: `yarn.lock`")
+        self.assertNotIn("size:", body)
+
+    def test_the_line_cap_comes_from_config(self):
+        self.config(autoMaxLines=1)
+        self.change({"docs.md": "a\nb\n"})
+        self.human("size: 2 changed lines")
+
+    # branch protection
+
+    def test_a_ruleset_requiring_approvals_is_human(self):
+        self.state["rules"] = [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}]
+        self.save()
+        self.human("protection: main requires 1 approving review")
+
+    def test_a_ruleset_without_approvals_classifies(self):
+        self.state["rules"] = [{"type": "pull_request", "parameters": {"required_approving_review_count": 0}},
+                               {"type": "deletion"}]
+        self.save()
+        self.classifies()
+
+    def test_classic_protection_requiring_approvals_is_human(self):
+        self.state["protection"] = {"main": {"required_pull_request_reviews": {"required_approving_review_count": 2}}}
+        self.save()
+        self.human("protection: main requires 2 approving reviews")
+
+    def test_classic_protection_without_reviews_classifies(self):
+        self.state["protection"] = {"main": {"required_status_checks": {"contexts": []}}}
+        self.save()
+        self.classifies()
+
+    def test_unreadable_classic_protection_is_human(self):
+        self.state["protection"] = {"main": "forbidden"}
+        self.save()
+        self.human("protection: main is protected and its protection is unreadable")
+
+    # together
+
+    def test_every_rule_hit_is_listed(self):
+        self.state["pulls"][str(PR)]["user"] = "stranger"
+        self.state["rules"] = [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}}]
+        self.save()
+        self.config(autoMaxLines=1)
+        self.change({"CLAUDE.md": "a\nb\n"})
+        self.human("authors:", "paths: `CLAUDE.md`", "size:", "protection:")
 
 
 class Decide(Cli):

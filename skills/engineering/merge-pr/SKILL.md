@@ -1,6 +1,6 @@
 ---
 name: merge-pr
-description: "Run the merge gate on a PR into base: check every gate names its HEAD, classify its risk tier, and post the tier on the PR. Use after review-fix-pr and qa-pr, or when the user runs /merge-pr."
+description: "Run the merge gate on a PR into base: apply the fixed rules, check every gate names its HEAD, classify its risk tier, and post the tier on the PR. Use after review-fix-pr and qa-pr, or when the user runs /merge-pr."
 ---
 
 # merge-pr
@@ -14,8 +14,8 @@ Run this skill in the main session, never inside a subagent: step 2 spawns the c
 ## Steps
 
 1. **Check.** Run `<skill dir>/merge-pr check <pr>` from inside the repo. Its first line is the risk tier so far:
-   - `human`: a gate is missing or stale on HEAD. The script already posted the reasons and the label; relay them to the operator and stop.
-   - `classify`: every gate names HEAD. The rest of the output is the classifier brief ([`CLASSIFIER.md`](CLASSIFIER.md), filled).
+   - `human`: a fixed rule hit (untrusted author, human path, over the line cap, base requires approvals), or a gate is missing or stale on HEAD. The script already posted every reason and the label; relay them to the operator and stop. No classifier runs: nothing lowers a rule's `human`.
+   - `classify`: no rule hit and every gate names HEAD. The rest of the output is the classifier brief ([`CLASSIFIER.md`](CLASSIFIER.md), filled).
    - Exit 2 refuses the PR, such as one that targets another branch than base (a slice PR into its spec branch): relay the reason and stop.
 
    Done when you hold `human` with its reasons, a refusal, or the brief.

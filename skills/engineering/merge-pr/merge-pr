@@ -2,6 +2,7 @@
 """merge-pr: the deterministic half of the merge gate. See README.md."""
 
 import argparse
+import fnmatch
 import importlib.machinery
 import importlib.util
 import json
@@ -23,6 +24,21 @@ LABEL_COLORS = {"auto": "0E8A16", "human": "FBCA04"}
 MARKER = "<!-- merge-gate "
 LINKED = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+#(\d+)", re.I)
 CI_GREEN = {"success", "neutral", "skipped"}
+AUTO_MAX_LINES = 400
+MAX_COMMITS, MAX_FILES = 250, 3000  # what GitHub's PR commits and files endpoints list at most
+LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+             "Gemfile.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock", "go.sum", "Cargo.lock",
+             "Package.resolved", "composer.lock", "Podfile.lock", "mix.lock", "pubspec.lock", "flake.lock")
+HUMAN_PATHS = (
+    # CI, the gate's own config, agent instructions and settings
+    ".github/workflows/", "drive-spec.json", "CLAUDE.md", "AGENTS.md", ".claude/",
+    # dependency manifests and lockfiles
+    "package.json", "Gemfile", "*.gemspec", "pyproject.toml", "requirements*.txt", "Pipfile", "setup.py",
+    "setup.cfg", "go.mod", "Cargo.toml", "Package.swift", "composer.json", "Podfile", "mix.exs", "pubspec.yaml",
+    "build.gradle", "build.gradle.kts", "pom.xml", "flake.nix", *LOCKFILES,
+    # migrations and schema
+    "db/migrate/", "migrations/", "schema.rb", "structure.sql", "schema.prisma", "schema.sql",
+)
 
 
 class Gate:
@@ -52,12 +68,105 @@ class Gate:
             raise Failed(".claude/drive-spec.json: `autoKinds` is a list of kind names", REFUSE)
         return kinds
 
+    def listed(self, key, default):
+        value = self.config.get(key, default)
+        if not (isinstance(value, list) and all(isinstance(x, str) and x for x in value)):
+            raise Failed(f".claude/drive-spec.json: `{key}` is a list of non-empty strings", REFUSE)
+        return value
+
+    def max_lines(self):
+        n = self.config.get("autoMaxLines", AUTO_MAX_LINES)
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            raise Failed(".claude/drive-spec.json: `autoMaxLines` is a whole number", REFUSE)
+        return n
+
     def shadow(self):
         return self.config.get("autoMerge", False) is not True
 
 
 def at(stamp):
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
+# rules: each forces `human`, none lowers it
+
+def matches(pattern, path):
+    """A human path pattern against a repo-relative path. Ending in `/`, it is a directory: everything under it.
+    Otherwise a glob (`*` crosses `/`). Either way it matches at the path's start or after any `/`."""
+    tails = [path] + [path[i + 1:] for i, ch in enumerate(path) if ch == "/"]
+    if pattern.endswith("/"):
+        return any(t.startswith(pattern) for t in tails)
+    return any(fnmatch.fnmatchcase(t, pattern) for t in tails)
+
+
+def pr_files(g):
+    return json_lines(gh("--paginate", f"repos/{g.repo}/pulls/{g.pr}/files?per_page=100", "--jq", ".[]"))
+
+
+def authors_rule(g, pr):
+    try:
+        trusted = g.listed("trustedAuthors", None) if "trustedAuthors" in g.config else [
+            json.loads(gh("user"))["login"]]
+    except Failed as e:
+        if e.code == REFUSE:
+            raise
+        return False, f"no trusted authors: `trustedAuthors` unset and the gh user unreadable ({e})"
+    commits = json_lines(gh("--paginate", f"repos/{g.repo}/pulls/{g.pr}/commits?per_page=100", "--jq", ".[]"))
+    why = []
+    if pr["user"]["login"] not in trusted:
+        why.append(f"PR author `{pr['user']['login']}` is not a trusted author")
+    for c in commits:
+        login = (c.get("author") or {}).get("login")
+        if not login:
+            why.append(f"commit {c['sha'][:12]} has no GitHub account for its author")
+        elif login not in trusted:
+            why.append(f"commit {c['sha'][:12]} by `{login}` is not a trusted author")
+    if len(commits) >= MAX_COMMITS:
+        why.append(f"{MAX_COMMITS} commits or more: GitHub lists no further authors")
+    return (False, "; ".join(why)) if why else (True, f"{len(commits) + 1} trusted")
+
+
+def paths_rule(g, files):
+    patterns = list(HUMAN_PATHS) + g.listed("humanPaths", [])
+    hits = []
+    for f in files:
+        for name in dict.fromkeys(filter(None, (f.get("previous_filename"), f["filename"]))):
+            pattern = next((p for p in patterns if matches(p, name)), None)
+            if pattern:
+                hits.append(f"`{name}` matches `{pattern}`")
+    if len(files) >= MAX_FILES:
+        hits.append(f"{MAX_FILES} files or more: GitHub lists no further files")
+    return (False, ", ".join(hits)) if hits else (True, f"{len(files)} files, none a human path")
+
+
+def size_rule(g, files):
+    counted = [f for f in files if not ds.TEST_PATH.search(f["filename"])
+               and f["filename"].rsplit("/", 1)[-1] not in LOCKFILES]
+    lines, cap = sum(f["additions"] + f["deletions"] for f in counted), g.max_lines()
+    detail = f"{lines} changed lines, tests and lockfiles not counted (`autoMaxLines` {cap})"
+    return lines <= cap, detail
+
+
+def protection_rule(g, base):
+    """Base protection that requires approving reviews: a ruleset's `pull_request` rule, or classic protection."""
+    try:
+        rules = json.loads(gh(f"repos/{g.repo}/rules/branches/{base}"))
+        counts = [r.get("parameters", {}).get("required_approving_review_count", 0) for r in rules
+                  if r.get("type") == "pull_request"]
+        if json.loads(gh(f"repos/{g.repo}/branches/{base}")).get("protected"):
+            try:
+                classic = json.loads(gh(f"repos/{g.repo}/branches/{base}/protection"))
+                counts.append((classic.get("required_pull_request_reviews") or {}).get(
+                    "required_approving_review_count", 0))
+            except Failed as e:
+                if "404" not in str(e):
+                    return False, f"{base} is protected and its protection is unreadable ({e})"
+    except Failed as e:
+        return False, f"{base}'s rules are unreadable ({e})"
+    need = max(counts, default=0)
+    if need:
+        return False, f"{base} requires {need} approving review{'s' if need > 1 else ''}"
+    return True, f"{base} requires no approving review"
 
 
 # gates
@@ -220,7 +329,10 @@ def cmd_check(pr_n):
     head = pr["head"]["sha"]
     comments = g.comments()
     checks = [{"gate": "base", "ok": True, "detail": f"targets {base}"}]
-    for name, (ok, detail) in (("verify", verify_gate(g, head)), ("review-fix-pr", review_gate(g, pr, head, comments)),
+    files = pr_files(g)
+    for name, (ok, detail) in (("authors", authors_rule(g, pr)), ("paths", paths_rule(g, files)),
+                               ("size", size_rule(g, files)), ("protection", protection_rule(g, base)),
+                               ("verify", verify_gate(g, head)), ("review-fix-pr", review_gate(g, pr, head, comments)),
                                ("qa-pr", qa_gate(g, pr, head, comments)), ("ci", ci_gate(g, head))):
         checks.append({"gate": name, "ok": ok, "detail": detail})
     failing = [f"{c['gate']}: {c['detail']}" for c in checks if not c["ok"]]
