@@ -32,6 +32,14 @@ _Avoid_: allowed author, whitelisted user
 The merge gate deciding a risk tier and posting it without acting on it.
 _Avoid_: dry run, audit mode
 
+**Freshen**:
+Merge the latest base into a PR's head before the merge gate decides its risk tier.
+_Avoid_: rebase, update branch
+
+**Stale gate**:
+A gate whose record names a commit other than the PR's HEAD.
+_Avoid_: outdated check
+
 **Spec**:
 An issue describing a feature, broken into tracer-bullet issues that drive-spec builds into one draft PR.
 _Avoid_: epic, parent issue
