@@ -1,7 +1,7 @@
 import type { CommandRunInput, UiPane } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { boardSlices, githubUrl, lastAction, pickRun, shown, statusLine } from './register'
+import { boardSlices, githubUrl, lastAction, pickRun, shown } from './register'
 
 const CMD = (args: string): CommandRunInput => ({
   command: 'drive-spec-view',
@@ -59,12 +59,12 @@ const FILES: Record<string, string> = {
 // The test runner has timers; the mod's own types leave them out.
 declare function setTimeout(fn: () => void, ms: number): unknown
 
-// The command answers at once and reads in the background: wait for the status line the read ends on.
+// The command answers at once and reads in the background: wait for the read to reach the run's landed.jsonl.
 async function until(isDone: () => boolean): Promise<void> {
   for (let i = 0; i < 200 && !isDone(); i++) await new Promise<void>(r => setTimeout(r, 5))
 }
 
-test('shows the run this session drives, with its steps, slices and agent, and puts it in the status line', async ($, on) => {
+test('shows the run this session drives, with its steps, slices and agent', async ($, on) => {
   on('command.register', () => ({ value: { command: 'drive-spec-view' } }))
   let panes: UiPane[] = []
   on('ui.open', (_, e) => {
@@ -76,11 +76,7 @@ test('shows the run this session drives, with its steps, slices and agent, and p
     return { value: undefined }
   })
   on('ui.panes', () => ({ value: panes }))
-  const lines: (string | undefined)[] = []
-  on('ui.status', (_, e) => {
-    lines.push(e.text)
-    return { value: undefined }
-  })
+  const landed: string[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('clock.every', () => ({ value: undefined }))
   on('clock.now', () => ({ value: NOW }))
@@ -93,6 +89,7 @@ test('shows the run this session drives, with its steps, slices and agent, and p
   }))
   on('fs.stat', (_, e) => ({ value: { kind: 'file' as const, size: (FILES[e.path] ?? '').length, mtimeMs: NOW - 30_000, isLink: false } }))
   on('fs.read', (_, e) => {
+    if (e.path.endsWith('/landed.jsonl')) landed.push(e.path)
     const text = FILES[e.path]
     if (text === undefined) throw new Error('ENOENT')
     return { value: text.slice(e.offset ?? 0) }
@@ -110,10 +107,9 @@ test('shows the run this session drives, with its steps, slices and agent, and p
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   expect(await $.command.run(CMD(''))).toEqual({ text: 'drive-spec pane opened.' })
   await $.command.run(CMD('follow'))
-  await until(() => planned.length > 0 && Boolean(lines.at(-1)?.includes('#10')))
+  await until(() => planned.length > 0 && Boolean(landed.at(-1)?.includes('spec-10/')))
 
   expect(planned[0]?.slice(0, 4)).toEqual(['/home/.claude/skills/drive-spec/drive-spec', 'plan', '10', '--json'])
-  expect(lines.at(-1)).toBe('drive-spec #10 · running · build 6/11 · 1/3 landed')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /◎ this session/ })).toBeTruthy()
@@ -136,14 +132,14 @@ test('shows the run this session drives, with its steps, slices and agent, and p
 
   // Picking another spec shows it, its question first.
   await $.command.run(CMD('20'))
-  await until(() => Boolean(lines.at(-1)?.includes('#20')))
+  await until(() => Boolean(landed.at(-1)?.includes('spec-20/')))
   const picked = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await picked.find({ type: 'Text', text: /▲ waiting on you/ })).toBeTruthy()
   expect(await picked.find({ type: 'Text', text: /Keep the old export\?/ })).toBeTruthy()
   await picked.unmount()
 
   await $.command.run(CMD('follow'))
-  await until(() => Boolean(lines.at(-1)?.includes('#10')))
+  await until(() => Boolean(landed.at(-1)?.includes('spec-10/')))
   expect(await $.command.run(CMD(''))).toEqual({ text: 'drive-spec pane closed.' })
   expect(panes).toEqual([])
 })
@@ -158,11 +154,7 @@ test('opens the pane on its own once this session drives a run, and not again on
     return { value: { isPlaced: true } }
   })
   on('ui.panes', () => ({ value: panes }))
-  const lines: (string | undefined)[] = []
-  on('ui.status', (_, e) => {
-    lines.push(e.text)
-    return { value: undefined }
-  })
+  const landed: string[] = []
   const clock = mock.clock(on, { now: NOW })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
@@ -176,6 +168,7 @@ test('opens the pane on its own once this session drives a run, and not again on
   })
   on('fs.stat', () => ({ value: { kind: 'file' as const, size: 0, mtimeMs: NOW, isLink: false } }))
   on('fs.read', (_, e) => {
+    if (e.path.endsWith('/landed.jsonl')) landed.push(e.path)
     const text = FILES[e.path]
     if (text === undefined) throw new Error('ENOENT')
     return { value: text }
@@ -188,20 +181,16 @@ test('opens the pane on its own once this session drives a run, and not again on
   await until(() => opens > 0)
   expect(opens).toBe(1)
 
-  expect(lines.at(-1)).toContain('drive-spec #10')
   panes = []
-  lines.length = 0
   const before = lists
   await clock.advance(2_000)
   await until(() => lists > before)
   await clock.advance(2_000)
   await until(() => lists > before + 1)
   expect(opens).toBe(1)
-  // The tick read the run again and found the status line unchanged: it is not sent again.
-  expect(lines).toEqual([])
 })
 
-test('does not open the pane on its own in a Rex pane, but still sets the status line', async ($, on) => {
+test('does not open the pane on its own in a Rex pane', async ($, on) => {
   on('command.register', () => ({ value: { command: 'drive-spec-view' } }))
   let opens = 0
   on('ui.open', () => {
@@ -209,11 +198,7 @@ test('does not open the pane on its own in a Rex pane, but still sets the status
     return { value: { isPlaced: true } }
   })
   on('ui.panes', () => ({ value: [] }))
-  const lines: (string | undefined)[] = []
-  on('ui.status', (_, e) => {
-    lines.push(e.text)
-    return { value: undefined }
-  })
+  const landed: string[] = []
   mock.clock(on, { now: NOW })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
@@ -223,6 +208,7 @@ test('does not open the pane on its own in a Rex pane, but still sets the status
   on('fs.list', () => ({ value: [{ name: 'spec-10.json', kind: 'file' as const, size: 1, mtimeMs: NOW, isLink: false }] }))
   on('fs.stat', () => ({ value: { kind: 'file' as const, size: 0, mtimeMs: NOW, isLink: false } }))
   on('fs.read', (_, e) => {
+    if (e.path.endsWith('/landed.jsonl')) landed.push(e.path)
     const text = FILES[e.path]
     if (text === undefined) throw new Error('ENOENT')
     return { value: text }
@@ -232,8 +218,7 @@ test('does not open the pane on its own in a Rex pane, but still sets the status
   }))
 
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  await until(() => Boolean(lines.at(-1)?.includes('drive-spec #10')))
-  expect(lines.at(-1)).toContain('drive-spec #10')
+  await until(() => landed.length > 0)
   expect(opens).toBe(0)
 })
 
@@ -241,11 +226,7 @@ test('with the pane closed the plan comes from plan.json alone; open, a tick rea
   on('command.register', () => ({ value: { command: 'drive-spec-view' } }))
   let panes: UiPane[] = []
   on('ui.panes', () => ({ value: panes }))
-  const lines: (string | undefined)[] = []
-  on('ui.status', (_, e) => {
-    lines.push(e.text)
-    return { value: undefined }
-  })
+  const landed: string[] = []
   const clock = mock.clock(on, { now: NOW })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
@@ -259,6 +240,7 @@ test('with the pane closed the plan comes from plan.json alone; open, a tick rea
     ...FILES, [`${COMMON}/drive-spec/spec-10/plan.json`]: JSON.stringify({ at: NOW / 1000 - 600, plan: kept }),
   }
   on('fs.read', (_, e) => {
+    if (e.path.endsWith('/landed.jsonl')) landed.push(e.path)
     const text = files[e.path]
     if (text === undefined) throw new Error('ENOENT')
     return { value: text }
@@ -271,9 +253,7 @@ test('with the pane closed the plan comes from plan.json alone; open, a tick rea
   })
 
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  await until(() => Boolean(lines.at(-1)?.includes('#10')))
-  // #11 is landed in landed.jsonl though plan.json still has it todo.
-  expect(lines.at(-1)).toBe('drive-spec #10 · running · build 6/11 · 1/3 landed')
+  await until(() => landed.length > 0)
   await clock.advance(2_000)
   await clock.advance(2_000)
   expect(planned).toEqual([])
@@ -322,11 +302,6 @@ describe('slices and agents', () => {
     expect(githubUrl('')).toBe('')
   })
 
-  test('the status line flags a question waiting on the operator', () => {
-    const run = { spec: 5, why: '', state: 'waiting', step: 'explore', summary: '', next: '', question: 'Q?',
-      isBlocking: true, base: '', branch: '', prUrl: '', title: '', slices: [] }
-    expect(statusLine(run)).toBe('drive-spec #5 · waiting · explore 5/11 · ▲ waiting on you')
-  })
 })
 
 test('ages keep the precision the pane shows, so an idle tick writes no new model', () => {

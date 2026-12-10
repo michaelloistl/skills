@@ -152,17 +152,6 @@ export function runRows(runs: Map<number, Status>): RunRow[] {
     .sort((a, b) => (rank[a.state] ?? 5) - (rank[b.state] ?? 5) || b.spec - a.spec)
 }
 
-/** One status-line entry for the run. */
-export function statusLine(run: Run): string {
-  const i = STEPS.indexOf(run.step)
-  const where = i >= 0 ? `${run.step} ${i + 1}/${STEPS.length}` : run.step
-  const landed = run.slices.filter(s => s.state === 'landed').length
-  const parts = [`drive-spec #${run.spec}`, `${run.state} · ${where}`]
-  if (run.slices.length) parts.push(`${landed}/${run.slices.length} landed`)
-  if (run.question && run.isBlocking) parts.push('▲ waiting on you')
-  return parts.join(' · ')
-}
-
 // ── io ────────────────────────────────────────────────────────────────────
 
 // null once the session folder turns out not to be a git repository: not asked again.
@@ -259,7 +248,7 @@ async function keptPlan($: EngineInterface, common: string, spec: number): Promi
   }
 }
 
-/** The plan: from `plan.json` alone while the pane is closed, so the status line costs no GitHub call. With the pane
+/** The plan: from `plan.json` alone while the pane is closed, so a closed pane costs no GitHub call. With the pane
  * open, `drive-spec plan --max-age` every minute, which other sessions' reads and a running build share; once all
  * its slices close it cannot change, so it is read once more only on refresh, which reads the tracker afresh. */
 async function planOf($: EngineInterface, spec: number, common: string, nowMs: number, isShown: boolean,
@@ -301,15 +290,6 @@ async function setModel($: EngineInterface, next: Model): Promise<void> {
   if (JSON.stringify(await read($, model)) !== JSON.stringify(next)) await update($, model, () => next)
 }
 
-let lastStatus: string | undefined | null = null
-
-/** The status line, sent only when its text changes, for the same reason. */
-function setStatus($: EngineInterface, text: string | undefined): void {
-  if (text === lastStatus) return
-  lastStatus = text
-  $.ui.status(text)
-}
-
 /** One read at a time: a timer tick joins the read under way; a forced one waits it out and reads again. */
 async function refresh($: EngineInterface, forcePlan = false): Promise<void> {
   if (inflight && !forcePlan) return inflight
@@ -327,7 +307,6 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
     const common = await findCommonDir($)
     if (!common) {
       await setModel($, { ...EMPTY, error: 'The session folder is not a git repository.' })
-      setStatus($, undefined)
       return
     }
     const nowMs = await $.clock.now()
@@ -338,7 +317,6 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
     const repoUrl = githubUrl(str([...runs.values()][0]?.repo))
     if (spec === undefined || !status) {
       await setModel($, { repoUrl, runs: runRows(runs) })
-      setStatus($, undefined)
       return
     }
     const [plan, agents, landedText] = await Promise.all([
@@ -358,7 +336,6 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
       slices: boardSlices(plan, agents, landedOf(landedText ?? ''), now),
     }
     await setModel($, { repoUrl: githubUrl(str(status.repo)) || repoUrl, run, runs: runRows(runs) })
-    setStatus($, statusLine(run))
     // The web app queues a typed command behind the turn: open the pane unasked once this session's run shows up.
     // Not in Rex, which shows the run in its own pane (alt+cmd+r).
     if (why === 'this session' && (await read($, autoOpened)) !== spec && !(await $.env.get('REX_BLOCK'))) {
@@ -395,9 +372,8 @@ export const register: Register = on => {
       description: 'Toggle the drive-spec run pane; /drive-spec-view <spec> shows that spec, /drive-spec-view follow this session\'s run',
       immediate: true,
     })
-    lastStatus = null
     void refresh($)
-    // The status line follows the run whether or not the pane is open: it reads local files only.
+    // Ticks with the pane closed too, to open it once this session's run shows up: it reads local files only.
     $.clock.every(STATUS_MS, () => void refresh($))
     return next(e)
   })
