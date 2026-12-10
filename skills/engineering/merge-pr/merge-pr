@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""merge-pr: the deterministic half of the merge gate. See README.md."""
+
+import argparse
+import fnmatch
+import importlib.machinery
+import importlib.util
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("drive_spec", str(HERE.parent / "drive-spec" / "drive-spec"))
+ds = importlib.util.module_from_spec(importlib.util.spec_from_loader("drive_spec", _loader))
+_loader.exec_module(ds)
+Failed, REFUSE, sh, git, gh, json_lines = ds.Failed, ds.REFUSE, ds.sh, ds.git, ds.gh, ds.json_lines
+
+AUTO_KINDS = ("docs", "copy", "tests", "internal-tooling", "flagged-additive")
+TIERS = ("auto", "human")
+LABELS = {"auto": "merge-gate:auto", "human": "merge-gate:human"}
+LABEL_COLORS = {"auto": "0E8A16", "human": "FBCA04"}
+MARKER = "<!-- merge-gate "
+LINKED = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\b:?\s+#(\d+)", re.I)
+CI_GREEN = {"success", "neutral", "skipped"}
+AUTO_MAX_LINES = 400
+MAX_COMMITS, MAX_FILES = 250, 3000  # what GitHub's PR commits and files endpoints list at most
+LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+             "Gemfile.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock", "go.sum", "Cargo.lock",
+             "Package.resolved", "composer.lock", "Podfile.lock", "mix.lock", "pubspec.lock", "flake.lock")
+HUMAN_PATHS = (
+    # CI, the gate's own config, agent instructions and settings
+    ".github/workflows/", "drive-spec.json", "CLAUDE.md", "AGENTS.md", ".claude/",
+    # dependency manifests and lockfiles
+    "package.json", "Gemfile", "*.gemspec", "pyproject.toml", "requirements*.txt", "Pipfile", "setup.py",
+    "setup.cfg", "go.mod", "Cargo.toml", "Package.swift", "composer.json", "Podfile", "mix.exs", "pubspec.yaml",
+    "build.gradle", "build.gradle.kts", "pom.xml", "flake.nix", *LOCKFILES,
+    # migrations and schema
+    "db/migrate/", "migrations/", "schema.rb", "structure.sql", "schema.prisma", "schema.sql",
+)
+
+
+class Gate:
+    """Where a PR's merge gate runs: repo, base, config, and the state `check` hands to `decide`."""
+
+    def __init__(self, pr):
+        self.pr = pr
+        common = Path(sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip())
+        self.common, self.repo_dir = common, common.parent
+        self.config = ds.load_config(self.repo_dir)
+        self.repo = ds.repo_slug(git(self.repo_dir, "remote", "get-url", "origin"))
+        self.state_file = common / "merge-pr" / str(pr) / "check.json"
+        self.verified = common / "drive-spec" / f"merge-pr-{pr}" / "verified"
+
+    def base(self):
+        return self.config.get("baseBranch") or json.loads(gh(f"repos/{self.repo}"))["default_branch"]
+
+    def pull(self):
+        return json.loads(gh(f"repos/{self.repo}/pulls/{self.pr}"))
+
+    def comments(self):
+        return json_lines(gh("--paginate", f"repos/{self.repo}/issues/{self.pr}/comments", "--jq", ".[]"))
+
+    def auto_kinds(self):
+        kinds = self.config.get("autoKinds", list(AUTO_KINDS))
+        if not (isinstance(kinds, list) and all(isinstance(k, str) and k for k in kinds)):
+            raise Failed(".claude/drive-spec.json: `autoKinds` is a list of kind names", REFUSE)
+        return kinds
+
+    def listed(self, key, default):
+        value = self.config.get(key, default)
+        if not (isinstance(value, list) and all(isinstance(x, str) and x for x in value)):
+            raise Failed(f".claude/drive-spec.json: `{key}` is a list of non-empty strings", REFUSE)
+        return value
+
+    def max_lines(self):
+        n = self.config.get("autoMaxLines", AUTO_MAX_LINES)
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            raise Failed(".claude/drive-spec.json: `autoMaxLines` is a whole number", REFUSE)
+        return n
+
+    def shadow(self):
+        return self.config.get("autoMerge", False) is not True
+
+
+def at(stamp):
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
+# rules: each forces `human`, none lowers it
+
+def matches(pattern, path):
+    """A human path pattern against a repo-relative path. Ending in `/`, it is a directory: everything under it.
+    Otherwise a glob (`*` crosses `/`). Either way it matches at the path's start or after any `/`."""
+    tails = [path] + [path[i + 1:] for i, ch in enumerate(path) if ch == "/"]
+    if pattern.endswith("/"):
+        return any(t.startswith(pattern) for t in tails)
+    return any(fnmatch.fnmatchcase(t, pattern) for t in tails)
+
+
+def pr_files(g):
+    return json_lines(gh("--paginate", f"repos/{g.repo}/pulls/{g.pr}/files?per_page=100", "--jq", ".[]"))
+
+
+def authors_rule(g, pr):
+    try:
+        trusted = g.listed("trustedAuthors", None) if "trustedAuthors" in g.config else [
+            json.loads(gh("user"))["login"]]
+    except Failed as e:
+        if e.code == REFUSE:
+            raise
+        return False, f"no trusted authors: `trustedAuthors` unset and the gh user unreadable ({e})"
+    commits = json_lines(gh("--paginate", f"repos/{g.repo}/pulls/{g.pr}/commits?per_page=100", "--jq", ".[]"))
+    why = []
+    if pr["user"]["login"] not in trusted:
+        why.append(f"PR author `{pr['user']['login']}` is not a trusted author")
+    for c in commits:
+        login = (c.get("author") or {}).get("login")
+        if not login:
+            why.append(f"commit {c['sha'][:12]} has no GitHub account for its author")
+        elif login not in trusted:
+            why.append(f"commit {c['sha'][:12]} by `{login}` is not a trusted author")
+    if len(commits) >= MAX_COMMITS:
+        why.append(f"{MAX_COMMITS} commits or more: GitHub lists no further authors")
+    return (False, "; ".join(why)) if why else (True, f"{len(commits) + 1} trusted")
+
+
+def paths_rule(g, files):
+    patterns = list(HUMAN_PATHS) + g.listed("humanPaths", [])
+    hits = []
+    for f in files:
+        for name in dict.fromkeys(filter(None, (f.get("previous_filename"), f["filename"]))):
+            pattern = next((p for p in patterns if matches(p, name)), None)
+            if pattern:
+                hits.append(f"`{name}` matches `{pattern}`")
+    if len(files) >= MAX_FILES:
+        hits.append(f"{MAX_FILES} files or more: GitHub lists no further files")
+    return (False, ", ".join(hits)) if hits else (True, f"{len(files)} files, none a human path")
+
+
+def size_rule(g, files):
+    counted = [f for f in files if not ds.TEST_PATH.search(f["filename"])
+               and f["filename"].rsplit("/", 1)[-1] not in LOCKFILES]
+    lines, cap = sum(f["additions"] + f["deletions"] for f in counted), g.max_lines()
+    detail = f"{lines} changed lines, tests and lockfiles not counted (`autoMaxLines` {cap})"
+    return lines <= cap, detail
+
+
+def protection_rule(g, base):
+    """Base protection that requires approving reviews: a ruleset's `pull_request` rule, or classic protection."""
+    try:
+        rules = json.loads(gh(f"repos/{g.repo}/rules/branches/{base}"))
+        counts = [r.get("parameters", {}).get("required_approving_review_count", 0) for r in rules
+                  if r.get("type") == "pull_request"]
+        if json.loads(gh(f"repos/{g.repo}/branches/{base}")).get("protected"):
+            try:
+                classic = json.loads(gh(f"repos/{g.repo}/branches/{base}/protection"))
+                counts.append((classic.get("required_pull_request_reviews") or {}).get(
+                    "required_approving_review_count", 0))
+            except Failed as e:
+                if "404" not in str(e):
+                    return False, f"{base} is protected and its protection is unreadable ({e})"
+    except Failed as e:
+        return False, f"{base}'s rules are unreadable ({e})"
+    need = max(counts, default=0)
+    if need:
+        return False, f"{base} requires {need} approving review{'s' if need > 1 else ''}"
+    return True, f"{base} requires no approving review"
+
+
+# gates
+
+def verify_gate(g, head):
+    try:
+        rec = json.loads((g.verified / f"{head}.json").read_text())
+    except (OSError, ValueError):
+        return False, f"no gate verdict on {head[:12]}"
+    if rec.get("exit") != 0:
+        return False, f"red on {head[:12]}"
+    return True, f"green {head[:12]}"
+
+
+def last_push(g, pr, head):
+    """When HEAD reached the PR: the later of its commit's committer date and the branch's newest push."""
+    times = [at(git(g.repo_dir, "show", "-s", "--format=%cI", head))]
+    try:
+        pushes = json.loads(gh(f"repos/{g.repo}/activity?ref={pr['head']['ref']}&activity_type=push&per_page=1"))
+    except Failed:
+        pushes = []
+    times += [at(p["timestamp"]) for p in pushes if p.get("timestamp")]
+    return max(times)
+
+
+def review_gate(g, pr, head, comments):
+    runs = [c for c in comments if c["body"].startswith("review-fix-pr ")]
+    if not runs:
+        return False, "no `review-fix-pr done` comment"
+    latest = sorted(runs, key=lambda c: at(c["created_at"]))[-1]
+    first = latest["body"].splitlines()[0]
+    if not first.startswith("review-fix-pr done:"):
+        return False, f"{first.removeprefix('review-fix-pr ').split(':')[0]}: {first}"
+    pushed = last_push(g, pr, head)
+    if at(latest["created_at"]) <= pushed:
+        return False, f"stale: the last `review-fix-pr done` predates the push of {head[:12]}"
+    return True, first
+
+
+def qa_gate(g, pr, head, comments):
+    if g.config.get("qa") is False:
+        if ds.listed(ds.section(pr["body"], "Unverified")):
+            return False, "QA off, and the PR lists unverified behaviour"
+        return True, "QA off"
+    done = [c["body"].splitlines()[0] for c in comments if c["body"].startswith(f"qa-pr done at {head[:12]}:")]
+    if not done:
+        return False, f"no `qa-pr done` comment names {head[:12]}"
+    failed = re.search(r"\b(\d+) failed\b", done[-1])
+    if not failed or failed.group(1) != "0":
+        return False, f"{failed.group(1) if failed else '?'} failed: {done[-1]}"
+    return True, done[-1]
+
+
+def ci_gate(g, head):
+    runs = json_lines(gh("--paginate", f"repos/{g.repo}/commits/{head}/check-runs?per_page=100",
+                         "--jq", ".check_runs[]"))
+    statuses = json_lines(gh("--paginate", f"repos/{g.repo}/commits/{head}/status?per_page=100",
+                             "--jq", ".statuses[]"))
+    latest = {}
+    for r in sorted(runs, key=lambda r: r["id"]):
+        latest[r["name"]] = r["conclusion"] if r["status"] == "completed" else r["status"]
+    for s in statuses:
+        latest.setdefault(s["context"], s["state"])
+    if not latest:
+        return True, "no checks: verify stands alone"
+    bad = [f"{name} {result}" for name, result in sorted(latest.items()) if result not in CI_GREEN]
+    if bad:
+        return False, ", ".join(bad)
+    return True, f"{len(latest)} green"
+
+
+def linked_issue(g, body):
+    m = LINKED.search(body or "")
+    if not m:
+        return "none"
+    try:
+        issue = json.loads(gh(f"repos/{g.repo}/issues/{m.group(1)}"))
+    except Failed:
+        return f"#{m.group(1)} (unreadable)"
+    return f"#{issue['number']} {issue['title']}\n\n{issue.get('body') or ''}".strip()
+
+
+def diff_of(g, pr, base, head):
+    git(g.repo_dir, "fetch", "-q", "origin", base, pr["head"]["ref"])
+    fetched = git(g.repo_dir, "rev-parse", f"refs/remotes/origin/{pr['head']['ref']}")
+    if fetched != head:
+        raise Failed(f"#{g.pr} HEAD moved while checking ({head[:12]} → {fetched[:12]}): run check again", REFUSE)
+    return sh(["git", "-C", str(g.repo_dir), "diff", f"refs/remotes/origin/{base}...{head}"])
+
+
+def fill(name, values):
+    body = (HERE / name).read_text().split("```markdown\n", 1)[1].rsplit("\n```", 1)[0]
+    left = [x.group(0) for x in re.finditer(r"<([a-z][a-z ]*)>", body) if x.group(1) not in values]
+    if left:
+        raise Failed(f"{name} has placeholders the script does not fill: {', '.join(left)}")
+    return re.sub(r"<([a-z][a-z ]*)>", lambda x: str(values[x.group(1)]), body).strip()
+
+
+def fence_for(*texts):
+    longest = max((len(x) for t in texts for x in re.findall(r"`+", t)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+# record
+
+def ensure_label(g, tier):
+    name = LABELS[tier]
+    try:
+        gh(f"repos/{g.repo}/labels/{name.replace(':', '%3A')}", "--silent")
+    except Failed:
+        gh(f"repos/{g.repo}/labels", "-f", f"name={name}", "-f", f"color={LABEL_COLORS[tier]}", "--silent")
+
+
+def set_label(g, tier):
+    ensure_label(g, tier)
+    gh(f"repos/{g.repo}/issues/{g.pr}/labels", "-f", f"labels[]={LABELS[tier]}", "--silent")
+    other = LABELS["human" if tier == "auto" else "auto"]
+    try:
+        gh("-X", "DELETE", f"repos/{g.repo}/issues/{g.pr}/labels/{other.replace(':', '%3A')}", "--silent")
+    except Failed:
+        pass
+
+
+def comment_body(g, tier, kind, reason, head, checks):
+    held = ("Held by shadow mode (`autoMerge` off): nothing merged, marked ready or requested."
+            if g.shadow() else "Held: this merge-pr does not act on a risk tier yet.")
+    rows = "\n".join(f"| {c['gate']} | {'pass' if c['ok'] else 'fail'} | {c['detail']} |" for c in checks)
+    return (f"{MARKER}tier={tier} kind={kind or '-'} head={head} held={'shadow' if g.shadow() else 'unbuilt'} -->\n"
+            f"**merge-gate**: risk tier `{tier}`, kind `{kind or '-'}`, at `{head}`.\n\n"
+            f"Reason: {reason}\n\n| Check | Result | Detail |\n|---|---|---|\n{rows}\n\n{held}\n")
+
+
+def record(g, tier, kind, reason, head, checks):
+    """Post or update the PR's one merge-gate comment, and set its one merge-gate label."""
+    body = comment_body(g, tier, kind, reason, head, checks)
+    mine = [c for c in g.comments() if c["body"].startswith(MARKER)]
+    if mine:
+        out = gh("-X", "PATCH", f"repos/{g.repo}/issues/comments/{mine[0]['id']}", "-f", f"body={body}")
+    else:
+        out = gh(f"repos/{g.repo}/issues/{g.pr}/comments", "-f", f"body={body}")
+    set_label(g, tier)
+    return json.loads(out).get("html_url", "")
+
+
+def held_line(g):
+    return "held by shadow mode: nothing merged" if g.shadow() else "held: merge-pr does not act on a risk tier yet"
+
+
+# commands
+
+def cmd_check(pr_n):
+    g = Gate(pr_n)
+    pr = g.pull()
+    base = g.base()
+    if pr["base"]["ref"] != base:
+        raise Failed(f"#{pr_n} targets {pr['base']['ref']}, not {base}: the merge gate governs PRs into base only",
+                     REFUSE)
+    if pr["state"] != "open":
+        raise Failed(f"#{pr_n} is {pr['state']}", REFUSE)
+    head = pr["head"]["sha"]
+    comments = g.comments()
+    checks = [{"gate": "base", "ok": True, "detail": f"targets {base}"}]
+    files = pr_files(g)
+    for name, (ok, detail) in (("authors", authors_rule(g, pr)), ("paths", paths_rule(g, files)),
+                               ("size", size_rule(g, files)), ("protection", protection_rule(g, base)),
+                               ("verify", verify_gate(g, head)), ("review-fix-pr", review_gate(g, pr, head, comments)),
+                               ("qa-pr", qa_gate(g, pr, head, comments)), ("ci", ci_gate(g, head))):
+        checks.append({"gate": name, "ok": ok, "detail": detail})
+    failing = [f"{c['gate']}: {c['detail']}" for c in checks if not c["ok"]]
+    g.state_file.parent.mkdir(parents=True, exist_ok=True)
+    if failing:
+        g.state_file.write_text(json.dumps({"head": head, "tier": "human", "checks": checks}))
+        url = record(g, "human", None, "; ".join(failing), head, checks)
+        print("human")
+        for line in failing:
+            print(f"- {line}")
+        print(f"{held_line(g)}; merge-gate comment: {url}")
+        return 0
+    diff = diff_of(g, pr, base, head)
+    body, issue = pr["body"] or "", linked_issue(g, pr["body"])
+    g.state_file.write_text(json.dumps({"head": head, "tier": None, "checks": checks}))
+    print("classify")
+    print(fill("CLASSIFIER.md", {"pr": pr_n, "repo": g.repo, "title": pr["title"], "diff": diff.rstrip("\n"),
+                                 "body": body.strip(), "issue": issue, "fence": fence_for(diff, body, issue),
+                                 "kinds": "\n".join(f"- `{k}`" for k in g.auto_kinds())}))
+    return 0
+
+
+def classified(g, text):
+    """The risk tier, kind and reason a classification gives, held to the allowed kinds."""
+    try:
+        c = json.loads(text.strip().splitlines()[-1] if text.strip() else "")
+        if not isinstance(c, dict):
+            raise ValueError
+    except ValueError:
+        return "human", None, f"classification unreadable: {text.strip()[:200]!r}"
+    kind, reason = c.get("kind"), str(c.get("reason") or "no reason given").strip()
+    kind = kind if isinstance(kind, str) and kind.strip() else None
+    if not kind:
+        return "human", None, f"the classifier named no kind. {reason}"
+    if kind not in g.auto_kinds():
+        return "human", kind, f"`{kind}` is not an auto kind ({', '.join(g.auto_kinds())}). {reason}"
+    if c.get("tier") != "auto":
+        return "human", kind, reason
+    return "auto", kind, reason
+
+
+def cmd_decide(pr_n, source):
+    g = Gate(pr_n)
+    text = sys.stdin.read() if source == "-" else Path(source).read_text()
+    try:
+        state = json.loads(g.state_file.read_text())
+    except (OSError, ValueError):
+        raise Failed(f"no check on #{pr_n} to decide: run `merge-pr check {pr_n}` first", REFUSE)
+    if state["tier"] == "human":
+        raise Failed(f"check put #{pr_n} in the human tier at {state['head'][:12]}: nothing to classify", REFUSE)
+    head = g.pull()["head"]["sha"]
+    if head != state["head"]:
+        raise Failed(f"#{pr_n} HEAD moved since check ({state['head'][:12]} → {head[:12]}): "
+                     f"run `merge-pr check {pr_n}` again", REFUSE)
+    tier, kind, reason = classified(g, text)
+    url = record(g, tier, kind, reason, head, state["checks"])
+    print(tier)
+    print(f"{held_line(g)}; merge-gate comment: {url}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="merge-pr", description="The merge gate's deterministic half. See README.md.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check", help="gates on HEAD: prints human with the reasons, or classify with the brief")
+    c.add_argument("pr")
+    d = sub.add_parser("decide", help="reads {tier, kind, reason}, records the risk tier on the PR")
+    d.add_argument("pr")
+    d.add_argument("--classification", required=True, help="a file holding the classifier's JSON, or - for stdin")
+    args = p.parse_args()
+    if not args.pr.lstrip("#").isdigit():
+        p.error(f"not a PR number: {args.pr}")
+    pr = int(args.pr.lstrip("#"))
+    try:
+        code = cmd_check(pr) if args.cmd == "check" else cmd_decide(pr, args.classification)
+    except Failed as e:
+        print(f"merge-pr: {e}", file=sys.stderr)
+        code = e.code
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
