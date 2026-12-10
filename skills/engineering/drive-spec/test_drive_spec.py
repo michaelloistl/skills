@@ -191,6 +191,16 @@ class Parsing(unittest.TestCase):
     def test_none_names_no_blockers(self):
         self.assertEqual(ds.blockers_of("## Blocked by\n\nNone (can start immediately)\n"), [])
 
+    def test_a_repo_qualified_ref_names_a_blocker_in_that_repo(self):
+        body = ("## Blocked by\n\n* acme/app#4244 (native blocked-by link set).\n- Acme/App#3, #4 and acme/app#5: x\n"
+                "* PR acme/app#9 merged first.\n\nBlocked by: acme/app#6\n")
+        self.assertEqual(ds.blockers_of(body, "acme/app"), [3, 4, 5, 6, 4244])
+
+    def test_a_ref_into_another_repo_is_not_a_blocker_here(self):
+        body = "## Blocked by\n\n- other/lib#3\n- acme/app#4, other/lib#5\n"
+        self.assertEqual(ds.blockers_of(body, "acme/app"), [4])
+        self.assertEqual(ds.blockers_of(body), [3, 4, 5])
+
     def test_repo_slug(self):
         for url in ["git@github.com:acme/app.git", "https://github.com/acme/app.git/",
                     "http://local_proxy@127.0.0.1:1234/git/acme/app"]:
@@ -314,6 +324,15 @@ class OutsideBlockers(unittest.TestCase):
         self.assertEqual(numbers(p), [12, 11])
         self.assertEqual(p["slices"][1]["blockers"], [12])
         self.assertEqual((p["slices"][0]["external_blockers"], p["slices"][0]["state"]), ([4], "waiting"))
+
+    def test_repo_qualified_body_blockers_join_native_ones(self):
+        body = "\n## Blocked by\n\n* acme/app#12 (native blocked-by link set).\n* other/lib#5\n"
+        p = plan([issue(11, 10, extra=body), issue(12, 10), issue(13, 10, extra="\n## Blocked by\n\n* acme/app#3\n")],
+                 native_blockers={11: [4], 13: [11]}, outside_states={3: "closed", 4: "open"}, repo="acme/app")
+        self.assertEqual(numbers(p), [12, 11, 13])
+        by = {s["number"]: s for s in p["slices"]}
+        self.assertEqual((by[11]["blockers"], by[11]["external_blockers"], by[11]["state"]), ([12], [4], "waiting"))
+        self.assertEqual((by[13]["blockers"], by[13]["external_blockers"], by[13]["state"]), ([11], [3], "todo"))
 
     def test_waiting_comes_after_closed_and_held_and_before_branch_states(self):
         heads = ["agent/local-spec-10-x", "agent/issue-12-a", "agent/issue-13-b"]
@@ -1608,6 +1627,18 @@ class Outside(Cli):
         self.assertEqual([(s["number"], s["state"], s["waiting_on"]) for s in p["slices"]],
                          [(11, "waiting", [6]), (12, "waiting", [5])])
         self.assertIn("outside the spec: #6 open (for #11), #5 open (for #12)", self.run_ds("plan", "10").stdout)
+
+    def test_plan_reads_repo_qualified_blockers_as_a_linear_mirror_writes_them(self):
+        slug = ds.repo_slug(str(self.origin))
+        self.state["issues"]["12"]["body"] = (f"## Parent\n\n{slug}#10\n\n## Blocked by\n\n"
+                                              f"* {slug}#11 (native blocked-by link set).\n* {slug}#5\n* other/lib#6\n")
+        self.save()
+        p = json.loads(self.run_ds("plan", "10", "--json").stdout)
+        self.assertEqual([(s["number"], s["blockers"], s["external_blockers"], s["state"]) for s in p["slices"]],
+                         [(11, [], [], "todo"), (12, [11], [5], "waiting")])
+        self.close_5()
+        p = json.loads(self.run_ds("plan", "10", "--json").stdout)
+        self.assertEqual(p["slices"][1]["state"], "todo")
 
     def test_frontier_stops_on_waiting_and_start_refuses_the_waiting_slice(self):
         self.land_11()

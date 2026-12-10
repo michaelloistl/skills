@@ -21,7 +21,9 @@ from pathlib import Path
 
 REF = re.compile(r"#(\d+)\b")
 HEADING = re.compile(r"^#{1,2}\s+(.*?)\s*#*\s*$")
-REFS = r"#\d+\b(?:\s*(?:,|&|\band\b)?\s*#\d+\b)*"
+BLOCKER_REF = re.compile(r"(?:([\w.-]+/[\w.-]+))?#(\d+)\b")
+QREF = r"(?:[\w.-]+/[\w.-]+)?#\d+\b"
+REFS = rf"{QREF}(?:\s*(?:,|&|\band\b)?\s*{QREF})*"
 BLOCKER_ITEM = re.compile(rf"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?({REFS})")
 BLOCKER_BARE = re.compile(rf"^\s*({REFS})\s*[.,;]?\s*$")
 BLOCKED_BY_LINE = re.compile(rf"^\s*(?:\*\*|__)?blocked by(?:\*\*|__)?:(?:\*\*|__)?\s*({REFS})", re.I)
@@ -149,12 +151,14 @@ def is_slice(i, spec):
             and spec in (i.get("parent"), parent_of(i.get("body"))))
 
 
-def blockers_of(body):
+def blockers_of(body, repo=None):
+    """Issue numbers on blocker lines; an `owner/name#N` ref counts only when it names `repo` (any, when None)."""
     runs = [m.group(1) for line in sections(body).get("blocked by", "").split("\n")
             for m in [BLOCKER_ITEM.match(line) or BLOCKER_BARE.match(line)] if m]
     runs += [m.group(1) for line in (body or "").replace("\r\n", "\n").split("\n")
              for m in [BLOCKED_BY_LINE.match(line)] if m]
-    return sorted({int(n) for run in runs for n in REF.findall(run)})
+    return sorted({int(n) for run in runs for slug, n in BLOCKER_REF.findall(run)
+                   if not slug or repo is None or slug.lower() == repo.lower()})
 
 
 def cycle_members(edges, nodes):
@@ -196,13 +200,14 @@ DEFERRED = "agent:deferred"
 
 
 def build_plan(spec, issues, heads, open_prs, held_label=None, cloud=False, native_blockers=None,
-               outside_states=None):
+               outside_states=None, repo=None):
     """The run's plan from tracker and branch facts alone.
 
     spec: the spec issue; issues: every issue whose body may reference it, and its native sub-issues;
     heads: branch names on origin; open_prs: head refs of open PRs into the spec branch;
     native_blockers: a slice's GitHub blocked-by issues, by slice;
-    outside_states: `open` or `closed` for blockers outside the spec, any one missing read as open.
+    outside_states: `open` or `closed` for blockers outside the spec, any one missing read as open;
+    repo: `owner/name`, so a body's blocker ref into another repo is not read as one of this repo's issues.
     """
     native_blockers, outside_states = native_blockers or {}, outside_states or {}
     n = spec["number"]
@@ -225,7 +230,7 @@ def build_plan(spec, issues, heads, open_prs, held_label=None, cloud=False, nati
 
     edges, external = {}, {}
     for m, i in slices.items():
-        refs = sorted(set(blockers_of(i.get("body"))) | set(native_blockers.get(m, ())))
+        refs = sorted(set(blockers_of(i.get("body"), repo)) | set(native_blockers.get(m, ())))
         edges[m] = [b for b in refs if b in slices]
         external[m] = [b for b in refs if b not in slices]
 
@@ -649,7 +654,7 @@ def blocker_facts(run, issues):
             found = []
         native[m] = [b["number"] for b in found]
         states.update((b["number"], b["state"]) for b in found)
-        for b in set(blockers_of(i.get("body"))) - set(slices) - set(states):
+        for b in set(blockers_of(i.get("body"), run.repo)) - set(slices) - set(states):
             states[b] = known[b]["state"] if b in known else \
                 json.loads(conditional_get(run.etags, f"repos/{run.repo}/issues/{b}", "{state}"))["state"]
     return native, states
@@ -667,7 +672,8 @@ def make_plan(run):
         save_etags(run)
     finally:
         run.etags = None
-    plan = build_plan(*facts, held_label=label, cloud=run.cloud, native_blockers=native, outside_states=states)
+    plan = build_plan(*facts, held_label=label, cloud=run.cloud, native_blockers=native, outside_states=states,
+                      repo=run.repo)
     write_plan_cache(run, plan)
     return plan
 
