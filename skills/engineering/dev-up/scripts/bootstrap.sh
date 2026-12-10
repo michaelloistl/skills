@@ -76,6 +76,19 @@ for env in development test; do
 done
 [ -z "$found" ] && echo "SKIP no per-env credentials in this repo"
 
+# 1a. Gems. A develop merge that bumps the lockfile leaves gems missing, and
+#     every later step that runs bin/rails (the Tailwind build, the DB checks)
+#     then fails with a confusing error instead of naming the missing gem.
+if [ -f Gemfile.lock ]; then
+  if bundle check >/dev/null 2>&1; then
+    echo "OK   gems installed"
+  elif bundle install --quiet >/dev/null 2>&1; then
+    echo "FIX  bundle install (lockfile had gems not installed)"
+  else
+    echo "FAIL bundle install failed -- run it by hand and read its error"; fail=1
+  fi
+fi
+
 # 1b. Gitignored eval fixtures (test/eval/**/*.local.yml), e.g. expected
 #     figures that are confidential and only hold against a local snapshot.
 #     The donor checkout holds the master copy; never overwrite a local one.
