@@ -259,5 +259,17 @@ done
 echo "DIR  $ROOT"
 echo "PORT $port"
 
+# 8. Local MCP token: the repo's mcp:local_config writes a live token into its
+#    gitignored .mcp.json, since a dev DB restore orphans the old one.
+if grep -qs "task local_config" lib/tasks/mcp.rake && git check-ignore -q .mcp.json 2>/dev/null; then
+  if PORT="$port" bin/rails mcp:local_config >/dev/null 2>&1; then
+    echo "OK   .mcp.json token refreshed"
+  else
+    echo "WARN .mcp.json token not refreshed -- run: bin/rails mcp:local_config"
+  fi
+else
+  echo "SKIP .mcp.json token (no mcp:local_config task or .mcp.json not ignored)"
+fi
+
 [ "$fail" -eq 1 ] && { echo "== bootstrap FAILED"; exit 1; }
 echo "== bootstrap OK"

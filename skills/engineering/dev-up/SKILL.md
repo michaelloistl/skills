@@ -26,6 +26,7 @@ Idempotent — safe to re-run, and each step is skipped when the repo doesn't us
    - `NOTE sidekiq already running` → **do not** start a second one (shared Redis + dev DB means two workers competing for the same queues).
    - Assets: one line per file in `app/assets/builds/` — `application.js`, `application.css`, `tailwind.css` — each checked on disk after its build. `FAIL <file> missing` names the command to run by hand; read its error. Every layout-rendering test raises `AssetNotFound` until both CSS files exist.
    - `SKIP` → that piece isn't part of this repo. Expected, not a problem.
+   - `.mcp.json token refreshed` → the repo's `mcp:local_config` wrote a live token for the local MCP server; restart the Claude session to reconnect. `WARN` → run it by hand and read its error.
    - `NOTE reserved for the main checkout` → in a worktree the script never picks the Procfile's port or the one after it (for example, with `web: bin/rails server -p 4000` in `Procfile.dev`: 4000 and 4001), even when free: the main checkout's `bin/dev` owns them and may just be down. Override with `RESERVED_PORTS="4000 4001 4100" bash …`; `RESERVED_PORTS=""` reserves nothing. The main checkout itself reserves nothing.
    - Want a port range clear of other sessions? `PORT_BASE=5300 bash …`.
 2. **Start the processes** from `DIR`, each as a separate background shell, on the printed `PORT`. Use the package manager the script reported:
