@@ -145,6 +145,70 @@ class NetworkRetry(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
 
+class PrCreate(unittest.TestCase):
+    """A PR create GitHub answers with a 5xx or an empty reply: the open PR for the head is taken, else retried."""
+
+    def setUp(self):
+        self.posts, self.sleeps, self.answers, self.found = [], [], [], []
+        real_gh, real_sleep = ds.gh, ds.time.sleep
+
+        def gh(*args):
+            self.posts.append(args)
+            answer = self.answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        ds.gh, ds.time.sleep = gh, self.sleeps.append
+        self.addCleanup(setattr, ds, "gh", real_gh)
+        self.addCleanup(setattr, ds.time, "sleep", real_sleep)
+        self.run_ = types.SimpleNamespace(repo="acme/app", prs=lambda state, base, head: list(self.found))
+
+    def create(self):
+        return ds.create_pr(self.run_, "main", "agent/issue-11-x", "-f", "title=T")
+
+    def test_a_5xx_after_github_made_the_pr_takes_the_open_one(self):
+        self.answers = [ds.Failed("gh api repos/acme/app/pulls: HTTP 502: Bad Gateway")]
+        self.found = [{"number": 7, "url": "https://github.com/acme/app/pull/7"}]
+        self.assertEqual(self.create(), {"number": 7, "url": "https://github.com/acme/app/pull/7"})
+        self.assertEqual((len(self.posts), self.sleeps), (1, []))
+
+    def test_an_empty_reply_with_no_pr_open_retries_with_backoff(self):
+        self.answers = [ds.Failed("gh api: unexpected end of JSON input"),
+                        ds.Failed("gh api: Server Error (HTTP 500)"),
+                        '{"number": 8, "url": "u"}']
+        self.assertEqual(self.create(), {"number": 8, "url": "u"})
+        self.assertEqual(self.sleeps, [5, 10])
+        self.assertIn("head=agent/issue-11-x", self.posts[-1])
+
+    def test_gives_up_after_about_five_minutes(self):
+        self.answers = [ds.Failed("gh api: HTTP 503: Service Unavailable")] * 20
+        with self.assertRaises(ds.Failed) as e:
+            self.create()
+        self.assertIn("none is open", str(e.exception))
+        self.assertGreaterEqual(sum(self.sleeps), 300)
+        self.assertLess(sum(self.sleeps), 360)
+
+    def test_a_4xx_fails_at_once(self):
+        self.answers = [ds.Failed("gh api: HTTP 422: Validation Failed")]
+        with self.assertRaises(ds.Failed):
+            self.create()
+        self.assertEqual((len(self.posts), self.sleeps), (1, []))
+
+
+class AdrAmendment(unittest.TestCase):
+    OLD = "# 0001\n\n**Status**: Accepted\n\n## Context\n\nPhones.\n\n## Decision\n\nOne row.\n\n## Consequences\n\nFew.\n"
+
+    def test_what_amends_an_adr(self):
+        self.assertTrue(ds.amends(self.OLD, self.OLD.replace("One row.", "Two rows.")))
+        self.assertTrue(ds.amends(self.OLD, self.OLD.replace("**Status**: Accepted", "**Status**: Accepted\n"
+                                                             "**Amended**: 2026-12-11 — two rows")))
+        self.assertTrue(ds.amends(self.OLD, self.OLD + "\n## Amendment — 2026-12-11\n\nTwo rows.\n"))
+        self.assertFalse(ds.amends(self.OLD, self.OLD.replace("Phones.", "Phones, at 375px.")))
+        self.assertFalse(ds.amends(self.OLD, self.OLD.replace("Few.", "Fewer.")))
+        self.assertFalse(ds.amends(self.OLD, self.OLD.replace("One row.", "One\nrow.")))
+
+
 class Parsing(unittest.TestCase):
     def test_parent_is_first_ref_in_its_section(self):
         body = "## What\n\nSee #99.\n\n## Parent\n\n#10 (and #11)\n\n## Blocked by\n\n#3\n"
@@ -1203,6 +1267,48 @@ class Integrate(Cli):
                           "Deviations:\n- gate.sh: the serializer needs its fixture built first\nUnverified: none")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
+    def adr_on_base(self, text):
+        (self.repo / "docs" / "adr").mkdir(parents=True, exist_ok=True)
+        self.commit(self.repo, "docs/adr/0001-one-row.md", text, "Record ADR 0001")
+        self.git(self.repo, "push", "-q", "origin", "main", "main:agent/local-spec-10-export")
+        self.git(self.wt, "pull", "-q", "--no-rebase", "origin", "agent/local-spec-10-export")
+
+    ADR = "# 0001 One row\n\n**Status**: Accepted\n\n## Context\n\nPhones.\n\n## Decision\n\nOne row.\n"
+
+    def test_refuses_an_amended_base_adr_its_deviations_leave_out(self):
+        self.adr_on_base(self.ADR)
+        self.commit(self.wt, "docs/adr/0001-one-row.md", self.ADR.replace("One row.", "Two rows."), "Fold to two rows")
+        out = self.run_ds("integrate", "10", "11", "--report", NONE)
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("amends ADRs base already has", out.stderr)
+        self.assertIn("docs/adr/0001-one-row.md", out.stderr)
+        self.assertIn("drive-spec ask 10", out.stderr)
+        self.assertIn("--ref #11", out.stderr)
+        self.assertEqual(self.gh_state()["pulls"], [])
+        out = self.run_ds("integrate", "10", "11", "--report",
+                          "Deviations:\n- docs/adr/0001-one-row.md: two rows, as the operator answered\nUnverified: none")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_an_adr_edit_outside_its_decision_and_an_adr_new_to_base_pass(self):
+        self.adr_on_base(self.ADR)
+        self.commit(self.wt, "docs/adr/0001-one-row.md", self.ADR.replace("Phones.", "Phones, at 375px."),
+                    "Sharpen the context")
+        self.commit(self.wt, "docs/adr/0002-new.md", self.ADR, "Record ADR 0002")
+        self.commit(self.wt, "docs/adr/0002-new.md", self.ADR.replace("One row.", "Two rows."), "Amend ADR 0002")
+        out = self.run_ds("integrate", "10", "11", "--report", NONE)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_refuses_an_adr_under_configured_adr_paths(self):
+        (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps({"verify": GATE, "adrPaths": ["decisions/*"]}))
+        (self.repo / "decisions").mkdir()
+        self.commit(self.repo, "decisions/one.md", self.ADR, "Record a decision")
+        self.git(self.repo, "push", "-q", "origin", "main", "main:agent/local-spec-10-export")
+        self.git(self.wt, "pull", "-q", "--no-rebase", "origin", "agent/local-spec-10-export")
+        self.commit(self.wt, "decisions/one.md", self.ADR + "\n**Amended**: 2026-12-11 — two rows\n", "Amend it")
+        out = self.run_ds("integrate", "10", "11", "--report", NONE)
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("decisions/one.md", out.stderr)
+
     def test_refuses_a_deleted_test_its_deviations_leave_out(self):
         self.advance_spec("test_serializer.py", "x\n")
         self.git(self.wt, "pull", "-q", "--no-rebase", "origin", "agent/local-spec-10-export")
@@ -1872,6 +1978,11 @@ if "--resume" in sys.argv:
         line = verify()
         open("rewritten.txt", "w").close()
         result(session, block(head(), "green", line))
+    elif mode == "proof":
+        proof = "ran the export, saw the CSV"
+        result(session, block(head(), "green", f"green {head()[:12]} (already verified)"))
+    elif mode == "proof-never":
+        result(session, block(head(), "green", f"green {head()[:12]} (already verified)"))
     else:
         result(session, block(head(), "green", verify()) if mode == "malformed" else "I have nothing more to add.")
     sys.exit(0)
@@ -2158,6 +2269,29 @@ class Build(BuildCase):
         self.assertIn("asked for its report only", out.stdout)
         self.assert_halted(out, 11, "its worktree dirty after one resume, which asked for its report only",
                            "rewritten.txt")
+        self.assertEqual((len(self.resumes(11)), self.gh_state()["pulls"]), (1, []))
+
+    def test_a_green_report_with_no_run_proof_sends_the_implementer_back_to_run_it(self):
+        (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps({"verify": GATE, "runProof": "docs/run.md"}))
+        self.mode(11, "proof")
+        self.mode(12, "proof")
+        out = self.run_ds("build", "10", "--sequential")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = out.stdout.splitlines()
+        self.assertRegex(lines[1], r"^resumed #11: the implementer's report has no `proof`.*; implementer pid \d+, "
+                                   r"asked for its proof$")
+        self.assertEqual(lines[3:5], ["integrated #11: merged #100", "landed #11"])
+        [argv] = self.resumes(11)
+        self.assertIn("never `unverified`", argv[-1])
+        self.assertIn("\n- Run proof (per `docs/run.md`): ran the export, saw the CSV\n",
+                      self.gh_state()["pulls"][0]["body"])
+
+    def test_still_no_run_proof_after_the_resume_halts(self):
+        (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps({"verify": GATE, "runProof": "docs/run.md"}))
+        self.mode(11, "proof-never")
+        out = self.run_ds("build", "10", "--sequential")
+        self.assertIn("asked for its proof", out.stdout)
+        self.assert_halted(out, 11, "still no proof after one resume")
         self.assertEqual((len(self.resumes(11)), self.gh_state()["pulls"]), (1, []))
 
     def test_still_no_report_after_the_resume_halts_naming_the_log(self):
@@ -2730,8 +2864,11 @@ class Report(unittest.TestCase):
                 ds.model_of(SimpleNamespace(config={"models": bad}), "qa")
 
     def test_proof_required_on_a_local_only_slice(self):
-        with self.assertRaises(ds.Failed):
-            self.parse(f"<report>{json.dumps(self.GOOD)}</report>", local=True)
+        for proof in (None, "", "  "):
+            with self.subTest(proof=proof), self.assertRaises(ds.NoProof):
+                self.parse(f"<report>{json.dumps(dict(self.GOOD, proof=proof))}</report>", local=True)
+        red = dict(self.GOOD, verdict="red")
+        self.assertEqual(self.parse(f"<report>{json.dumps(red)}</report>", local=True), red)
         good = dict(self.GOOD, proof="ran it")
         self.assertEqual(self.parse(f"<report>{json.dumps(good)}</report>", local=True), good)
 
@@ -3674,10 +3811,62 @@ class Boundaries(DispatcherCase):
         self.run_ds("verify", "10", str(self.spec_wt))
         out = self.run_ds("review", "10")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("already holds origin/main", out.stdout)
+        self.assertNotIn("origin/main", out.stdout)
         self.assertIn("review clean at round 1", out.stdout)
         out = self.run_ds("reviewed", "10")
         self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_a_clean_round_takes_base_once_however_far_base_moves(self):
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.run_ds("review", "10")
+        self.round_(1)
+        self.advance_main("base.txt", "x\n")
+        self.assertIn("merged origin/main", self.run_ds("review", "10").stdout)
+        self.advance_main("later.txt", "x\n")
+        self.run_ds("verify", "10", str(self.spec_wt))
+        runs = self.gate_runs()
+        out = self.run_ds("review", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("review clean at round 1", out.stdout)
+        self.assertNotIn("origin/main", out.stdout)
+        self.assertFalse((self.spec_wt / "later.txt").exists())
+        self.assertIn("review clean at round 1", self.run_ds("review", "10").stdout)
+        self.assertEqual(self.gate_runs(), runs)
+        self.assertEqual(self.run_ds("reviewed", "10").returncode, 0)
+
+    def test_reviewed_drops_a_judgement_call_decisions_md_settles(self):
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.run_ds("review", "10")
+        other = dict(self.CALL, path="a.txt", finding="Split the serializer.")
+        self.round_(1, self.CALL, other)
+        (self.notes() / "decisions.md").write_text("- Keep ExportJob in README?\n  Answer: keep it.\n")
+        self.assertIn("review clean at round 1", self.run_ds("review", "10").stdout)
+        out = self.run_ds("reviewed", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("dropped 1 judgement call(s) decisions.md settles: `README:1`", out.stdout)
+        left = (self.notes() / "left.md").read_text()
+        self.assertNotIn("Rename ExportJob", left)
+        self.assertIn("Split the serializer", left)
+
+    def test_the_reviewer_brief_names_each_base_adr_the_branch_amends(self):
+        self.run_ds("gate", "10", GATE)
+        adr = "# 0001\n\n## Decision\n\nOne row.\n"
+        work = self.tmp / "main-adr"
+        self.git(self.tmp, "clone", "-q", str(self.origin), str(work))
+        (work / "docs" / "adr").mkdir(parents=True)
+        self.commit(work, "docs/adr/0001-one-row.md", adr, "Record ADR 0001")
+        self.git(work, "push", "-q", "origin", "main")
+        self.close_all()
+        self.git(self.spec_wt, "merge", "-q", "--no-edit", "origin/main")
+        self.commit(self.spec_wt, "docs/adr/0001-one-row.md", adr.replace("One row.", "Two rows."), "Fold to two rows")
+        self.run_ds("verify", "10", str(self.spec_wt))
+        out = self.run_ds("review", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        brief = (self.notes() / "review" / "round-1.brief.md").read_text()
+        self.assertIn("The branch amends ADRs base already has: `docs/adr/0001-one-row.md`. Check each against "
+                      f"base's text, `git -C {self.spec_wt} show origin/main:FILE`", brief)
 
     def test_a_clean_round_whose_base_conflicts_goes_to_a_merger(self):
         self.run_ds("gate", "10", GATE)

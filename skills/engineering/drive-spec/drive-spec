@@ -62,6 +62,10 @@ UNSENT = re.compile(r"connection refused|refused to connect|econnrefused|handsha
 WRITE_METHODS = {"POST", "PATCH", "PUT", "DELETE"}
 FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
 NETWORK_TRIES, NETWORK_TIMEOUT, NETWORK_BACKOFF = 3, 60, 2
+# GitHub can answer a PR create with a 5xx, or an empty reply gh reports as bad JSON, after it has made the PR.
+SERVER_FAILED = re.compile(r"\bHTTP 5\d\d\b|unexpected end of JSON input", re.I)
+PR_RETRY_SECONDS = float(os.environ.get("DRIVE_SPEC_PR_RETRY_SECONDS", 300))
+PR_BACKOFF, PR_BACKOFF_CAP = 5, 60
 
 
 def git_verb(cmd):
@@ -1100,6 +1104,43 @@ def guarded_changes(run, wt, since):
     return out
 
 
+ADR_PATHS = ("docs/adr/*.md",)
+AMENDMENT_LINE = re.compile(r"^\*\*Amended\b.*$|^#{2,3} +Amendment\b.*$", re.M)
+DECISION_SECTION = re.compile(r"^## +Decision\b.*?$(.*?)(?=^## |\Z)", re.M | re.S)
+
+
+def adr_paths(run):
+    patterns = run.config.get("adrPaths")
+    return ADR_PATHS if patterns is None else patterns
+
+
+def amends(old, new):
+    """Whether `new` amends the ADR `old`: an amendment line or heading it adds, or its Decision section changed."""
+    added = set(AMENDMENT_LINE.findall(new)) - set(AMENDMENT_LINE.findall(old))
+    decision = [" ".join(m.group(1).split()) if m else "" for m in map(DECISION_SECTION.search, (old, new))]
+    return bool(added) or decision[0] != decision[1]
+
+
+def amended_adrs(run, wt, since, head="HEAD"):
+    """Each ADR on base that `since...head` amends: `adrPaths` globs (a `*` crossing `/`, default ADR_PATHS) on a
+    file `origin/<base>` has, whose text from the merge base gains an amendment line or a changed Decision."""
+    patterns, base = adr_paths(run), f"origin/{run.base()}"
+    fork = git(wt, "merge-base", since, head)
+    out = []
+    for line in git(wt, "diff", "--name-status", "-M", f"{fork}..{head}").splitlines():
+        status, *names = line.split("\t")
+        old, new = names[0], names[-1]
+        if status[:1] not in "MR" or not any(fnmatch.fnmatchcase(new, p) for p in patterns):
+            continue
+        if not at_head(wt, base, old):
+            continue
+        before = subprocess.run(["git", "-C", str(wt), "show", f"{fork}:{old}"], capture_output=True, text=True)
+        after = subprocess.run(["git", "-C", str(wt), "show", f"{head}:{new}"], capture_output=True, text=True)
+        if before.returncode == 0 and after.returncode == 0 and amends(before.stdout, after.stdout):
+            out.append(new)
+    return out
+
+
 def report(rec):
     """Print a verdict the way every caller reads it. True when green."""
     head = rec["sha"]
@@ -1424,6 +1465,13 @@ def cmd_integrate(spec, m, report_arg, wait=None):
             raise Failed("the slice changes what judges it, and its Deviations: list does not name it: "
                          + "; ".join(undeclared) + ": restore it, or report it as a deviation naming the path and why",
                          REFUSE)
+        unasked = [a for a in amended_adrs(run, wt, f"origin/{spec_branch}") if a not in (deviations or "")]
+        if unasked:
+            raise Failed(f"the slice amends ADRs base already has, and its Deviations: list does not name them: "
+                         f"{'; '.join(unasked)}. Amending a base ADR is the operator's call, never a deviation the "
+                         f"implementer grants itself: ask it through `drive-spec ask {spec} '<the amendment and why>' "
+                         f"--ref #{m}`; once answered, report it as a deviation naming the path and the answer, or "
+                         "restore the ADR", REFUSE)
         info = json.loads(gh(f"repos/{run.repo}/issues/{m}", "--jq", "{title, labels: [.labels[].name]}"))
         proved = proof_of(run, info["labels"])
         proof_lines = []
@@ -1433,11 +1481,9 @@ def cmd_integrate(spec, m, report_arg, wait=None):
                              "Proof: result", REFUSE)
             proof_lines = [f"- {proved[0]}: " + " ".join(proof.split())]
         git(wt, "push", "--quiet", "-u", "origin", branch)
-        pr = json.loads(gh(f"repos/{run.repo}/pulls", "-f", f"base={spec_branch}", "-f", f"head={branch}",
-                           "-f", f"title={info['title']}",
-                           "-f", "body=" + slice_body(spec, m, run_gate_of(run), "pending", proof_lines,
-                                                      listed(unverified), deviations or "none"),
-                           "--jq", "{number}"))["number"]
+        pr = create_pr(run, spec_branch, branch, "-f", f"title={info['title']}",
+                       "-f", "body=" + slice_body(spec, m, run_gate_of(run), "pending", proof_lines,
+                                                  listed(unverified), deviations or "none"))["number"]
         print(f"opened #{pr}")
 
     for _ in range(SPEC_MOVES):
@@ -1515,13 +1561,37 @@ def slice_listing(plan):
     return "Slices, in build order:\n" + "\n".join(f"- #{x['number']} {x['title']}" for x in plan["slices"])
 
 
+def create_pr(run, base, head, *fields):
+    """POST a PR `head → base` as `{number, url}`. A 5xx or an empty reply may come after GitHub made the PR: an
+    open PR for the head is taken as it; else the create is retried with backoff for PR_RETRY_SECONDS."""
+    waited, pause = 0.0, PR_BACKOFF
+    while True:
+        try:
+            return json.loads(gh(f"repos/{run.repo}/pulls", "-f", f"base={base}", "-f", f"head={head}", *fields,
+                                 "--jq", "{number, url: .html_url}"))
+        except Failed as e:
+            if not SERVER_FAILED.search(str(e)):
+                raise
+            failure = e
+        try:
+            found = run.prs("open", base, head)
+        except Failed:
+            found = []
+        if found:
+            print(f"found #{found[0]['number']} open for {head} after a failed create: {failure}", flush=True)
+            return {"number": found[0]["number"], "url": found[0]["url"]}
+        if waited >= PR_RETRY_SECONDS:
+            raise Failed(f"opening a PR for {head} failed for {waited:g}s, and none is open: {failure}")
+        time.sleep(pause)
+        waited += pause
+        pause = min(pause * 2, PR_BACKOFF_CAP)
+
+
 def ensure_spec_pr(run, plan, base):
     spec_pr = spec_pr_of(run, base, plan["spec_branch"])
     if not spec_pr:
-        spec_pr = json.loads(gh(f"repos/{run.repo}/pulls", "-F", "draft=true", "-f", f"base={base}",
-                                "-f", f"head={plan['spec_branch']}", "-f", f"title={plan['title']}",
-                                "-f", f"body=Ref #{run.spec}\n\n{slice_listing(plan)}",
-                                "--jq", "{number, url: .html_url}"))
+        spec_pr = create_pr(run, base, plan["spec_branch"], "-F", "draft=true", "-f", f"title={plan['title']}",
+                            "-f", f"body=Ref #{run.spec}\n\n{slice_listing(plan)}")
         print(f"opened draft spec PR {spec_pr['url']}")
     return spec_pr
 
@@ -2028,6 +2098,10 @@ DIRTY_PROMPT = ("You reported green, but {why}. `integrate` refuses a dirty work
                 "command after the gate, rewrote them: restore each to what HEAD holds and delete what it created; "
                 "or, if a change belongs in the slice, commit it and run the verify gate again, as {brief} says. "
                 "`git status --short` must print nothing. Then end with a fresh report block for the HEAD you leave.")
+PROOF_PROMPT = ("You reported green with no `proof`: {why}. The run proof is part of green, never `unverified`: "
+                "run the change as {brief} says now, starting the app or service yourself when none runs, and "
+                "watch each acceptance criterion work. Then end with a fresh report block whose `proof` says what "
+                "you ran and saw.")
 LIMIT_PROMPT = ("Your last run stopped at the account's usage limit ({why}), which has now reset. Carry on from "
                 "where you stopped, as {brief} says, and end your response as it asks.")
 REPORT = re.compile(r"<report>(.*?)</report>\s*\Z", re.S)
@@ -2163,7 +2237,13 @@ class Dirty(BadReport):
     asked, found, still = "asked to clear its worktree", "its worktree dirty", "its worktree still dirty"
 
 
-RESUMES = {c.kind: c for c in (BadReport, Dirty)}
+class NoProof(BadReport):
+    """A green report with no proof from a slice proved beyond the gate: the implementer is sent back to run it."""
+    kind, prompt = "proof", PROOF_PROMPT
+    asked, found, still = "asked for its proof", "no proof", "still no proof"
+
+
+RESUMES = {c.kind: c for c in (BadReport, Dirty, NoProof)}
 
 
 class Mismatch(Failed):
@@ -2192,8 +2272,11 @@ def parse_report(text, proved, log):
             raise bad(f"has `{k}` of the wrong type: {'a list of strings' if t is list else 'a string'} expected")
     if rep["verdict"] not in ("green", "red"):
         raise bad(f"has verdict {rep['verdict']!r}: green or red expected")
-    if proved and not (isinstance(rep["proof"], str) and rep["proof"].strip()):
-        raise bad("has no `proof`: this slice is proved beyond the gate, and the proof's result goes in it")
+    if proved and rep["proof"] is not None and not isinstance(rep["proof"], str):
+        raise bad("has `proof` of the wrong type: a string expected")
+    if proved and rep["verdict"] == "green" and not (rep["proof"] or "").strip():
+        raise NoProof(f"the implementer's report has no `proof`: this slice is proved beyond the gate, and the "
+                      f"proof's result goes in it; log {log}")
     if not proved and rep["proof"] is not None:
         raise bad("has a `proof`: null expected, as this slice needs no proof beyond the gate")
     return rep
@@ -3208,13 +3291,22 @@ def review_stop(run, k, rules, result):
             f"did not hold: {ask}")
 
 
-def judgement_calls(round_, base):
+def decided_judgements(run, findings):
+    """The judgement calls an operator answer in `decisions.md` already settles: each whose `path` it names."""
+    try:
+        text = (run.notes / "decisions.md").read_text()
+    except OSError:
+        return []
+    return [x for x in findings if x["kind"] == "judgement" and x.get("path") and x["path"] in text]
+
+
+def judgement_calls(round_, base, decided=()):
     """The round's findings for the operator, never for a fixer: each judgement call with its recommendation, and
-    each bug already on base, with how it fails."""
+    each bug already on base, with how it fails; none of `decided`, which an operator answer settles."""
     return [f"- {where(x)}: {' '.join(x['finding'].split())} "
             + (f"Recommend: {' '.join(x['recommend'].split())}" if x["kind"] == "judgement"
                else f"Pre-existing on {base}: {' '.join(x['fails'].split())}")
-            for x in round_["findings"] if x["kind"] in ("judgement", "pre-existing")]
+            for x in round_["findings"] if x["kind"] in ("judgement", "pre-existing") and x not in decided]
 
 
 def spec_head(run, plan, push, gated=True):
@@ -3346,7 +3438,12 @@ def cmd_review(spec):
             print(f"round {k} raised only test or doc findings to fix, after {waived_rounds(run, k)} round(s) whose "
                   "stop they waived: it counts as clean, and they go under Left from review")
         if not rules and reviewed_at(wt, data["head"], head, run.base()):
-            print(take_base(run, plan), flush=True)
+            meta_file = round_file(run, k, "meta.json")
+            meta = json.loads(meta_file.read_text())
+            if "base_taken" not in meta:
+                print(take_base(run, plan), flush=True)
+                meta["base_taken"] = git(wt, "rev-parse", "HEAD")
+                meta_file.write_text(json.dumps(meta))
             head = git(wt, "rev-parse", "HEAD")
             if not green(run, head, run_gate_of(run)):
                 run.status(step="review", state="running", summary=f"review clean at round {k}; the gate runs once "
@@ -3391,19 +3488,21 @@ def cmd_review(spec):
     slices = ", ".join(f"#{x['number']}" for x in plan["slices"])
     brief_path = round_file(run, k, "brief.md")
     guarded = guarded_changes(run, wt, f"origin/{run.base()}")
+    amended = amended_adrs(run, wt, f"origin/{run.base()}", head)
     prior = json.loads(round_file(run, k - 1, "meta.json").read_text())["head"] if earlier else ""
     brief_path.write_text(fill("REVIEWER.md", {
         "path": wt, "head": head, "base": run.base(), "spec": spec, "repo": run.repo, "slices": slices,
         "notes": run.notes, "k": k, "earlier": ", ".join(f"`{e}`" for e in earlier),
         "since": prior,
         "out": round_file(run, k, "json"), "key": key, "guarded": "; ".join(guarded),
+        "amended": ", ".join(f"`{a}`" for a in amended),
         "skill dir": Path(__file__).resolve().parent,
         "scope": f"{prior}..{head}" if earlier else f"origin/{run.base()}...{head}",
         "rules": ", ".join(f"`{x}`" for x in rule_docs(run, wt))
         or "none found on base: read `CLAUDE.md` or `AGENTS.md` and every document they point at"}, {
         "decided": decided, "covered": (run.notes / "coverage.md").is_file(), "earlier": bool(earlier),
         "keyed": bool(key), "guarded": bool(guarded), "checklisted": checklist(run, wt) is not None,
-        }) + "\n")
+        "amended": bool(amended)}) + "\n")
     run.status(step="review", state="running", summary=f"review round {k} at {head[:12]}",
                next=f"drive-spec review {spec} once the reviewer writes its findings", branch=plan["spec_branch"])
     print(f"brief: {brief_path}")
@@ -3438,7 +3537,11 @@ def cmd_reviewed(spec, left):
     if not reviewed_at(wt, last["head"], head, run.base()) or rules:
         raise Failed(f"round {ks[-1]} is not a clean review of {head[:12]}: `drive-spec review {spec}`", REFUSE)
     kept = run.notes / "left.md"
-    lines = judgement_calls(last, run.base()) + leftovers(rest, ks[-1]) \
+    decided = decided_judgements(run, last["findings"])
+    if decided:
+        print(f"dropped {len(decided)} judgement call(s) decisions.md settles: "
+              + ", ".join(where(x) for x in decided))
+    lines = judgement_calls(last, run.base(), decided) + leftovers(rest, ks[-1]) \
         + ([left.strip()] if left and left.strip() else [])
     if lines:
         kept.write_text("\n".join(lines) + "\n")

@@ -6,6 +6,7 @@
   "reviewRounds": 3,
   "testDocPaths": ["test/*", "docs/*", "*.md", "*_test.*"],
   "testDocRounds": 2,
+  "adrPaths": ["docs/adr/*.md"],
   "maxReds": 3,
   "parallel": false,
   "maxSlices": 5,
