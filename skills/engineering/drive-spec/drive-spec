@@ -466,13 +466,14 @@ class Run:
 
     def mode(self, sequential, max_slices):
         """Parallel or not, the landing ceiling, and the cap on slices running at once: `cloudMaxParallel` (default
-        2) in a cloud session, whose one VM runs every agent and gate, and none on the operator's machine."""
+        2) in a cloud session, whose one VM runs every agent and gate, else `localMaxParallel` (default 3)."""
         parallel = not sequential and self.config.get("parallel", True) is not False
         cap = None
-        if self.cloud and parallel:
-            cap = self.config.get("cloudMaxParallel", 2)
+        if parallel:
+            key, default = ("cloudMaxParallel", 2) if self.cloud else ("localMaxParallel", 3)
+            cap = self.config.get(key, default)
             if not (type(cap) is int and cap >= 1):
-                raise Failed(".claude/drive-spec.json: `cloudMaxParallel` is a whole number of at least 1", REFUSE)
+                raise Failed(f".claude/drive-spec.json: `{key}` is a whole number of at least 1", REFUSE)
         return parallel, self.config.get("maxSlices") if max_slices is None else max_slices, cap
 
     def status(self, **fields):

@@ -1588,15 +1588,33 @@ class Mode(unittest.TestCase):
         self.assertEqual(self.mode({}, True), (True, None, 2))
         self.assertEqual(self.mode({"cloudMaxParallel": 4}, True), (True, None, 4))
 
-    def test_no_cap_locally_or_when_sequential(self):
-        self.assertEqual(self.mode({"cloudMaxParallel": 4}, False), (True, None, None))
+    def test_local_caps_parallel_slices_at_three_by_default(self):
+        self.assertEqual(self.mode({}, False), (True, None, 3))
+        self.assertEqual(self.mode({"localMaxParallel": 5}, False), (True, None, 5))
+
+    def test_each_place_reads_only_its_own_cap(self):
+        self.assertEqual(self.mode({"cloudMaxParallel": 4}, False), (True, None, 3))
+        self.assertEqual(self.mode({"localMaxParallel": 5}, True), (True, None, 2))
+
+    def test_no_cap_when_sequential(self):
         self.assertEqual(self.mode({}, True, sequential=True), (False, None, None))
+        self.assertEqual(self.mode({}, False, sequential=True), (False, None, None))
+
+    def test_a_frontier_of_five_starts_three_locally_and_two_in_the_cloud(self):
+        five = slices(*((n, "todo", [], []) for n in range(11, 16)))
+        for config, cloud, started in (({}, False, [11, 12, 13]), ({"localMaxParallel": 4}, False, [11, 12, 13, 14]),
+                                       ({"localMaxParallel": 4}, True, [11, 12])):
+            parallel, max_slices, cap = self.mode(config, cloud)
+            f = ds.pick(five, parallel=parallel, max_slices=max_slices, cap=cap)
+            self.assertEqual(picked(f), [(n, "build") for n in started])
 
     def test_a_cap_that_is_not_a_whole_number_of_at_least_one_refuses(self):
-        for bad in (0, "2", True, 1.5):
-            with self.assertRaises(ds.Failed) as e:
-                self.mode({"cloudMaxParallel": bad}, True)
-            self.assertEqual(e.exception.code, ds.REFUSE)
+        for key, cloud in (("cloudMaxParallel", True), ("localMaxParallel", False)):
+            for bad in (0, "2", True, 1.5):
+                with self.assertRaises(ds.Failed) as e:
+                    self.mode({key: bad}, cloud)
+                self.assertEqual(e.exception.code, ds.REFUSE)
+                self.assertIn(key, str(e.exception))
 
 
 class Brief(unittest.TestCase):
