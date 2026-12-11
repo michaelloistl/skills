@@ -4,6 +4,8 @@
   "verify": "yarn typecheck && yarn test",
   "verifyTimeoutMinutes": 60,
   "reviewRounds": 3,
+  "testDocPaths": ["test/*", "docs/*", "*.md", "*_test.*"],
+  "testDocRounds": 2,
   "maxReds": 3,
   "parallel": false,
   "maxSlices": 5,

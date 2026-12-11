@@ -3964,6 +3964,86 @@ class Boundaries(DispatcherCase):
         self.assertEqual(out.returncode, 2)
         self.assertIn("2 review rounds", out.stderr)
 
+    TEST = {"kind": "bug", "path": "test/export_test.rb", "line": 1, "finding": "The test cannot fail.",
+            "fails": "Delete the export: the test still passes."}
+    DOC = {"kind": "rule", "rule": "spec #10: Export to CSV", "path": "docs/export.md", "line": 1,
+           "finding": "The doc names no date."}
+
+    def leftover_files(self):
+        (self.spec_wt / "test").mkdir(exist_ok=True)
+        (self.spec_wt / "docs").mkdir(exist_ok=True)
+        self.commit(self.spec_wt, "test/export_test.rb", "x\n", "Add the export test")
+        self.commit(self.spec_wt, "docs/export.md", "x\n", "Add the export doc")
+
+    def fixed_round(self, k, *findings):
+        self.run_ds("review", "10")
+        self.round_(k, *findings)
+        out = self.run_ds("review", "10")
+        if out.returncode:
+            return out
+        self.commit(self.spec_wt, f"fix-{k}.txt", "x\n", f"Fix round {k}")
+        self.run_ds("verify", "10", str(self.spec_wt))
+        return out
+
+    def test_a_repeated_test_or_doc_finding_goes_to_the_fixer_and_only_product_code_stops(self):
+        (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps({"verify": GATE, "reviewRounds": 3}))
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.leftover_files()
+        self.run_ds("verify", "10", str(self.spec_wt))
+        self.assertEqual(self.fixed_round(1, self.RULE).returncode, 0)
+        self.assertEqual(self.fixed_round(2, self.TEST, self.DOC).returncode, 0)
+        out = self.fixed_round(3, self.TEST, self.DOC)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("round 3 raised 2 finding(s) to fix", out.stdout)
+        out = self.fixed_round(4, self.TEST, self.RULE)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.fixed_round(5, self.TEST, self.RULE)
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("round 5 raised again what round 4 did: `README:1`; its fixes did not hold", out.stderr)
+        self.assertNotIn("test/export_test.rb", out.stderr)
+        self.assertFalse((self.notes() / "review" / "round-5.fix.md").exists())
+
+    def test_test_or_doc_leftovers_past_the_ceiling_go_under_left_from_review(self):
+        (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps({"verify": GATE, "reviewRounds": 1}))
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.leftover_files()
+        self.run_ds("verify", "10", str(self.spec_wt))
+        self.assertEqual(self.fixed_round(1, self.TEST).returncode, 0)
+        self.assertEqual(self.fixed_round(2, self.TEST, self.DOC).returncode, 0)
+        self.run_ds("review", "10")
+        self.round_(3, self.DOC, self.CALL)
+        out = self.run_ds("review", "10")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("round 3 raised only test or doc findings to fix, after 2 round(s)", out.stdout)
+        self.assertIn("review clean at round 3", out.stdout)
+        self.assertFalse((self.notes() / "review" / "round-3.fix.md").exists())
+        self.assertEqual(self.run_ds("reviewed", "10").returncode, 0)
+        self.assertTrue(self.status_file()["summary"].startswith("review left 2 finding(s) open after 3 round(s)"))
+        self.assertEqual(self.run_ds("confirm", "10").returncode, 0)
+        self.assertTrue(self.gh_state()["pulls"][1]["body"].endswith(
+            "\n- `docs/export.md:1`: The doc names no date. Test or doc leftover, unfixed after round 3: "
+            "Rule: spec #10: Export to CSV"))
+
+    def test_test_doc_paths_and_rounds_come_from_the_config(self):
+        (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps(
+            {"verify": GATE, "reviewRounds": 1, "testDocPaths": ["fix-*.txt"], "testDocRounds": 0}))
+        self.run_ds("gate", "10", GATE)
+        self.close_all()
+        self.leftover_files()
+        self.commit(self.spec_wt, "fix-0.txt", "x\n", "Add a fixture")
+        self.run_ds("verify", "10", str(self.spec_wt))
+        self.run_ds("review", "10")
+        self.round_(1, self.TEST)
+        out = self.run_ds("review", "10")
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn("ask the operator whether to go on", out.stderr)
+        self.round_(1, dict(self.TEST, path="fix-0.txt"))
+        out = self.run_ds("review", "10")
+        self.assertIn("round 1 raised only test or doc findings to fix, after 0 round(s)", out.stdout)
+        self.assertIn("review clean at round 1", out.stdout)
+
     def test_a_round_names_the_rule_docs_and_changed_files_it_applied(self):
         work = self.tmp / "rules"
         self.git(self.tmp, "clone", "-q", str(self.origin), str(work))

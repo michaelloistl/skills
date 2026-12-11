@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import fcntl
+import fnmatch
 import hashlib
 import io
 import json
@@ -2932,7 +2933,10 @@ def cmd_explored(spec, check=False):
 
 
 REVIEW_ROUNDS = 3
-KINDS = ("rule", "bug", "pre-existing", "judgement")
+TEST_DOC_PATHS = ("test/*", "tests/*", "spec/*", "docs/*", "*/test/*", "*/tests/*", "*/spec/*", "*/__tests__/*",
+                  "*_test.*", "*_spec.*", "*.test.*", "*.spec.*", "test_*.py", "*/test_*.py", "*.md")
+TEST_DOC_ROUNDS = 2
+KINDS =("rule", "bug", "pre-existing", "judgement")
 SOURCE = re.compile(r"spec #\d+|#\d+|decisions\.md|coverage\.md")
 
 
@@ -3103,12 +3107,87 @@ def finding_key(x):
     return (x["kind"], " ".join(str(x.get("rule") or "").split()).lower(), x.get("path") or "")
 
 
+def review_cap(run):
+    return run.config.get("reviewRounds") or REVIEW_ROUNDS
+
+
+def is_test_doc(run, x):
+    """Whether a finding sits on a test or doc path, `testDocPaths` from the config, else TEST_DOC_PATHS: globs on
+    the repo-relative path, a `*` crossing `/`. A finding with no path counts as product code."""
+    patterns = run.config.get("testDocPaths")
+    patterns = TEST_DOC_PATHS if patterns is None else patterns
+    return bool(x.get("path")) and any(fnmatch.fnmatchcase(x["path"], p) for p in patterns)
+
+
+def round_findings(run, k):
+    return json.loads(round_file(run, k, "json").read_text())["findings"]
+
+
+def stop_findings(run, k, rules):
+    """The findings to fix that would stop round k, product code or not: every one at a cap of one or from twice
+    the cap, else each the round before raised too (same kind, rule and file); none before the cap."""
+    cap = review_cap(run)
+    if k < cap:
+        return []
+    if k >= 2 * cap or k == 1:
+        return rules
+    earlier = {finding_key(x) for x in to_fix(round_findings(run, k - 1))}
+    return [x for x in rules if finding_key(x) in earlier]
+
+
+def waived_rounds(run, k):
+    """How many rounds before k went to a fixer though they would have stopped, because each finding that would
+    have stopped them was on a test or doc path."""
+    n = 0
+    for j in range(review_cap(run), k):
+        if not (round_file(run, j, "fix.md").is_file() and round_file(run, j, "json").is_file()):
+            continue
+        stops = stop_findings(run, j, to_fix(round_findings(run, j)))
+        if stops and all(is_test_doc(run, x) for x in stops):
+            n += 1
+    return n
+
+
+def answered_since_held(run, k):
+    meta = json.loads(round_file(run, k, "meta.json").read_text())
+    decisions = run.notes / "decisions.md"
+    return "held_at" in meta and decisions.is_file() and decisions.stat().st_mtime > meta["held_at"]
+
+
+def settled(run, k, rules):
+    """Whether round k's findings to fix are test and doc leftovers past the ceiling: every one on a test or doc
+    path, the round would stop on them, `testDocRounds` (default TEST_DOC_ROUNDS) rounds were already waived, no
+    fixer has the round yet, and no operator answer since it was held sends it to one. Such a round counts as clean,
+    and its findings join the left list."""
+    if not rules or round_file(run, k, "fix.md").is_file() or not all(is_test_doc(run, x) for x in rules):
+        return False
+    if not stop_findings(run, k, rules) or answered_since_held(run, k):
+        return False
+    ceiling = run.config.get("testDocRounds")
+    return waived_rounds(run, k) >= (TEST_DOC_ROUNDS if ceiling is None else ceiling)
+
+
+def open_findings(run, k, data):
+    """Round k's findings to fix, and its settled test and doc leftovers: one of the two lists is empty."""
+    rules = to_fix(data["findings"])
+    return ([], rules) if settled(run, k, rules) else (rules, [])
+
+
+def leftovers(rest, k):
+    return [f"- {where(x)}: {' '.join(x['finding'].split())} Test or doc leftover, unfixed after round {k}: "
+            + (f"Rule: {' '.join(x['rule'].split())}" if x["kind"] == "rule"
+               else f"Fails: {' '.join(x['fails'].split())}")
+            for x in rest]
+
+
 def review_stop(run, k, rules, result):
     """Why round k's fixes wait for the operator, or "". Past the cap a round goes on while each raises findings
     the last did not, since that is a review still finding things rather than fixes that do not hold; a finding
-    raised again, a cap of one, or twice the cap stops it. An answer recorded after the round first came here lets
-    it go on: that time is kept in the round's meta.json, so a findings file amended later keeps the answer."""
-    cap = run.config.get("reviewRounds") or REVIEW_ROUNDS
+    raised again, a cap of one, or twice the cap stops it. Only a finding in product code stops it: one on a test
+    or doc path still goes to the fixer, and `settled` bounds a loop of those. An answer recorded after the round
+    first came here lets it go on: that time is kept in the round's meta.json, so a findings file amended later
+    keeps the answer."""
+    cap = review_cap(run)
     if k < cap:
         return ""
     meta_file = round_file(run, k, "meta.json")
@@ -3116,19 +3195,17 @@ def review_stop(run, k, rules, result):
     if "held_at" not in meta:
         meta["held_at"] = result.stat().st_mtime
         meta_file.write_text(json.dumps(meta))
-    decisions = run.notes / "decisions.md"
-    if decisions.is_file() and decisions.stat().st_mtime > meta["held_at"]:
+    if answered_since_held(run, k):
         return ""
     ask = (f"ask the operator whether to go on (`drive-spec ask {run.spec} ...`); once answered, "
            f"`drive-spec review {run.spec}` hands the round to its fixer")
+    stops = [x for x in stop_findings(run, k, rules) if not is_test_doc(run, x)]
+    if not stops:
+        return ""
     if k >= 2 * cap or k == 1:
-        return f"{k} review rounds, and round {k} raised {len(rules)} finding(s) to fix: {ask}"
-    earlier = {finding_key(x) for x in to_fix(json.loads(round_file(run, k - 1, "json").read_text())["findings"])}
-    again = [x for x in rules if finding_key(x) in earlier]
-    if again:
-        return (f"round {k} raised again what round {k - 1} did: {', '.join(where(x) for x in again)}; its fixes "
-                f"did not hold: {ask}")
-    return ""
+        return f"{k} review rounds, and round {k} raised {len(stops)} finding(s) in product code to fix: {ask}"
+    return (f"round {k} raised again what round {k - 1} did: {', '.join(where(x) for x in stops)}; its fixes "
+            f"did not hold: {ask}")
 
 
 def judgement_calls(round_, base):
@@ -3260,10 +3337,14 @@ def cmd_review(spec):
                   f"`Read {round_file(run, k, 'brief.md')} and follow it.`; then `drive-spec review {spec}` again")
             return 0
         data = read_round(run, k, wt)
-        rules = to_fix(data["findings"])
+        rules, rest = open_findings(run, k, data)
         older = sum(1 for x in data["findings"] if x["kind"] == "pre-existing")
-        calls = len(data["findings"]) - len(rules) - older
-        calls_text = f"{calls} judgement call(s)" + (f" and {older} pre-existing bug(s)" if older else "")
+        calls = len(data["findings"]) - len(rules) - len(rest) - older
+        calls_text = f"{calls} judgement call(s)" + (f" and {older} pre-existing bug(s)" if older else "") \
+            + (f" and {len(rest)} test or doc leftover(s)" if rest else "")
+        if rest:
+            print(f"round {k} raised only test or doc findings to fix, after {waived_rounds(run, k)} round(s) whose "
+                  "stop they waived: it counts as clean, and they go under Left from review")
         if not rules and reviewed_at(wt, data["head"], head, run.base()):
             print(take_base(run, plan), flush=True)
             head = git(wt, "rev-parse", "HEAD")
@@ -3353,10 +3434,12 @@ def cmd_reviewed(spec, left):
     if not ks or not round_file(run, ks[-1], "json").is_file():
         raise Failed(f"no finished review round: `drive-spec review {spec}`", REFUSE)
     last = read_round(run, ks[-1], wt)
-    if not reviewed_at(wt, last["head"], head, run.base()) or to_fix(last["findings"]):
+    rules, rest = open_findings(run, ks[-1], last)
+    if not reviewed_at(wt, last["head"], head, run.base()) or rules:
         raise Failed(f"round {ks[-1]} is not a clean review of {head[:12]}: `drive-spec review {spec}`", REFUSE)
     kept = run.notes / "left.md"
-    lines = judgement_calls(last, run.base()) + ([left.strip()] if left and left.strip() else [])
+    lines = judgement_calls(last, run.base()) + leftovers(rest, ks[-1]) \
+        + ([left.strip()] if left and left.strip() else [])
     if lines:
         kept.write_text("\n".join(lines) + "\n")
     else:
