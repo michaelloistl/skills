@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# PreToolUse/Bash guard: block piping a drive-spec command's output (`drive-spec open … | tail`). Its exit code is
+# PreToolUse/Bash guard: block piping a drive-spec command's output (`drive-spec build … | tail`). Its exit code is
 # the verdict (2 refused, 3 conflict, 4 red, 5 inbox notes, 6 still running), and a pipe hands the shell the last stage's exit
 # instead, so a refusal reads as success and the next command runs on. Piping into it (`… | drive-spec integrate`)
 # stays allowed: that is its stdin.

@@ -47,7 +47,7 @@ A launch queues when any of these holds; each limit has an env override.
 
 ## State
 
-- Read: `$GIT_COMMON_DIR/drive-spec/status/spec-<n>.json`, written by drive-spec's `status.sh`. Written there: `spec-<n>.inbox.md`, the unread notes, and `archive/` for specs whose PR landed. Contract: [`../drive-spec/STATUS.md`](../drive-spec/STATUS.md).
+- Read: `$GIT_COMMON_DIR/drive-spec/status/spec-<n>.json`, written by `drive-spec`. Written there: `spec-<n>.inbox.md`, the unread notes, and `archive/` for specs whose PR landed. Contract: [`../drive-spec/STATUS.md`](../drive-spec/STATUS.md).
 - Written: `${XDG_STATE_HOME:-~/.local/state}/dispatch/`. `acked.json` holds the acked specs; `queue.json` the queued ones; `reported.json` what `watch` last reported, so a restart reports only what changed; `bases.json` the last base SHA seen per repo. `watch.pid` holds the running watch's pid.
 
 ## After a reboot
