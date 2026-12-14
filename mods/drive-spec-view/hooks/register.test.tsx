@@ -1,7 +1,7 @@
 import type { CommandRunInput, UiPane } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { boardSlices, githubUrl, lastAction, pickRun, shown } from './register'
+import { boardSlices, githubUrl, lastAction, pickRun, shown, usageOf } from './register'
 
 const CMD = (args: string): CommandRunInput => ({
   command: 'drive-spec-view',
@@ -54,6 +54,9 @@ const FILES: Record<string, string> = {
   [`${STATUS}/spec-20.json`]: JSON.stringify(SPEC_20),
   [`${COMMON}/drive-spec/spec-10/landed.jsonl`]: JSON.stringify({ slice: 11, pr: 41, at: '2026-11-26T09:30:00Z' }) + '\n',
   [LOG]: LOG_TEXT,
+  '/home/.claude/rate-limits.json': JSON.stringify({ at: NOW / 1000, rate_limits: {
+    five_hour: { used_percentage: 48.4, resets_at: NOW / 1000 + 3600 },
+    seven_day: { used_percentage: 85, resets_at: NOW / 1000 + 86400 } } }),
 }
 
 // The test runner has timers; the mod's own types leave them out.
@@ -120,6 +123,8 @@ test('shows the run this session drives, with its steps, slices and agent', asyn
   expect(await ui.find({ type: 'Text', text: /after #12/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /^Run the tests$|Bash Run the tests/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /^1\/3 landed$/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /^48%$/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /^85%$/ })).toBeTruthy()
   await ui.unmount()
 
   // Cloud sessions are watched from the desktop app, the web and phones.
@@ -302,6 +307,20 @@ describe('slices and agents', () => {
     expect(githubUrl('')).toBe('')
   })
 
+})
+
+test('the plan limits: share used, reset time, zero once reset, and how old once stale', () => {
+  const now = NOW / 1000
+  const usage = usageOf({ at: now, rate_limits: {
+    five_hour: { used_percentage: 48.4, resets_at: now + 3600 }, seven_day: { used_percentage: 85, resets_at: now + 86400 } } }, now)
+  expect(usage?.limits.map(l => [l.name, l.pct])).toEqual([['session', 48], ['week', 85]])
+  expect(usage?.limits[0]?.resets).toMatch(/^\d\d:\d\d$/)
+  expect(usage?.limits[1]?.resets).toMatch(/^[A-Z][a-z]{2} \d\d:\d\d$/)
+  expect(usage?.staleAgo).toBeUndefined()
+  const stale = usageOf({ at: now - 3600, rate_limits: { five_hour: { used_percentage: 90, resets_at: now - 60 } } }, now)
+  expect(stale).toEqual({ limits: [{ name: 'session', pct: 0, resets: expect.any(String) }], staleAgo: 3600 })
+  expect(usageOf({}, now)).toBeUndefined()
+  expect(usageOf(null, now)).toBeUndefined()
 })
 
 test('ages keep the precision the pane shows, so an idle tick writes no new model', () => {

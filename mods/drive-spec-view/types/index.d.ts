@@ -38,12 +38,20 @@ export type Run = {
   title: string
   slices: SliceView[]
 }
+export type Usage = {
+  /** The 5-hour `session` and the `week`: the share used, rounded, and when it resets, local `HH:MM` or `Ddd HH:MM`. */
+  limits: { name: string; pct: number; resets: string }[]
+  /** Seconds since the status line saved them, once older than 15 minutes. */
+  staleAgo?: number
+}
 export type Model = {
   /** https://github.com/<owner>/<name>, when the status file names the repo. */
   repoUrl: string
   run?: Run
   /** Every run in the repo, for the picker. */
   runs: RunRow[]
+  /** The plan's limits for this session's account, when its status line saved them. */
+  usage?: Usage
   error?: string
 }
 

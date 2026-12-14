@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentView, Model, Run, RunRow, SliceView } from '../types'
+import type { AgentView, Model, Run, RunRow, SliceView, Usage } from '../types'
 
 const PANE = 'drive-spec-view'
 const TITLE = 'drive-spec'
@@ -18,7 +18,7 @@ const ACTIVE = ['running', 'waiting']
 
 const EMPTY: Model = { repoUrl: '', runs: [] }
 // Change a tag when its value's fields change: it declines what an earlier version stored.
-const model = atom({ plugin: 'drive-spec-view', key: 'model' } as const, EMPTY, { shape: 'model-1' })
+const model = atom({ plugin: 'drive-spec-view', key: 'model' } as const, EMPTY, { shape: 'model-2' })
 // A spec the person picked for this session; 0 to follow the session's own run.
 const pinned = atom({ plugin: 'drive-spec-view', key: 'pinned' } as const, 0, { shape: 'pinned-1' })
 // The spec whose run this session drives that the pane already opened for on its own; 0 for none. Kept in the
@@ -281,6 +281,40 @@ let inflight: Promise<void> | undefined
 
 /** Seconds as `ago` shows them: exact under a minute, whole minutes after, so a tick that changes no figure on screen
  * leaves the model as it was. */
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const STALE_USAGE_S = 15 * 60
+
+/** The plan's limits from `<config>/rate-limits.json`, as chief-of-staff-view's `save-rate-limits.sh` writes it from
+ * the status line: the 5-hour session and the week, each the share used and when it resets in local time. */
+export function usageOf(raw: unknown, now: number): Usage | undefined {
+  const j = (raw && typeof raw === 'object' ? raw : {}) as Json
+  const limits = (j.rate_limits && typeof j.rate_limits === 'object' ? j.rate_limits : {}) as Record<string, Json>
+  const out: Usage['limits'] = []
+  for (const [name, key, withDay] of [['session', 'five_hour', false], ['week', 'seven_day', true]] as const) {
+    const lim = limits[key]
+    if (!lim || typeof lim !== 'object') continue
+    const resets = typeof lim.resets_at === 'number' ? lim.resets_at : 0
+    const pct = resets && resets < now ? 0 : Math.round(Number(lim.used_percentage) || 0)
+    const d = new Date(resets * 1000)
+    const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    out.push({ name, pct, resets: resets ? (withDay ? `${DAYS[d.getDay()]} ${hm}` : hm) : '' })
+  }
+  if (!out.length) return undefined
+  const at = typeof j.at === 'number' ? j.at : now
+  return now - at > STALE_USAGE_S ? { limits: out, staleAgo: shown(now - at) } : { limits: out }
+}
+
+/** This session's account's limits: its config folder is `$CLAUDE_CONFIG_DIR`, else `~/.claude`. */
+async function readUsage($: EngineInterface, now: number): Promise<Usage | undefined> {
+  const config = (await $.env.get('CLAUDE_CONFIG_DIR')) || `${(await $.env.get('HOME')) ?? ''}/.claude`
+  const text = await readText($, `${config}/rate-limits.json`)
+  try {
+    return text ? usageOf(JSON.parse(text), now) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function shown(seconds: number): number {
   return seconds < 60 ? Math.floor(seconds) : Math.floor(seconds / 60) * 60
 }
@@ -311,12 +345,13 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
     }
     const nowMs = await $.clock.now()
     const now = nowMs / 1000
-    const runs = await statusFiles($, common)
+    const [runs, usage] = await Promise.all([statusFiles($, common), readUsage($, now)])
+    const limits = usage ? { usage } : {}
     const { spec, why } = pickRun(runs, await read($, pinned), await $.session.id())
     const status = spec !== undefined ? runs.get(spec) : undefined
     const repoUrl = githubUrl(str([...runs.values()][0]?.repo))
     if (spec === undefined || !status) {
-      await setModel($, { repoUrl, runs: runRows(runs) })
+      await setModel($, { repoUrl, runs: runRows(runs), ...limits })
       return
     }
     const [plan, agents, landedText] = await Promise.all([
@@ -335,7 +370,7 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
       title: plan?.title ?? '',
       slices: boardSlices(plan, agents, landedOf(landedText ?? ''), now),
     }
-    await setModel($, { repoUrl: githubUrl(str(status.repo)) || repoUrl, run, runs: runRows(runs) })
+    await setModel($, { repoUrl: githubUrl(str(status.repo)) || repoUrl, run, runs: runRows(runs), ...limits })
     // The web app queues a typed command behind the turn: open the pane unasked once this session's run shows up.
     // Not in Rex, which shows the run in its own pane (alt+cmd+r).
     if (why === 'this session' && (await read($, autoOpened)) !== spec && !(await $.env.get('REX_BLOCK'))) {
@@ -409,6 +444,22 @@ export const register: Register = on => {
     const refreshButton = (
       <Button key="refresh" plain dimColor onPress={() => void refresh($, true)}>↻ refresh</Button>
     )
+    const usageLine = m.usage && (
+      <Box key="usage" flexDirection="row" flexWrap="wrap" columnGap={3}>
+        {m.usage.limits.map(l => {
+          const c = l.pct < 50 ? 'success' : l.pct < 80 ? 'warning' : 'error'
+          return (
+            <Box key={`limit-${l.name}`} flexDirection="row" gap={1} flexShrink={0}>
+              <Text color="subtle" bold>{l.name}</Text>
+              <Text color={c}>{bar(l.pct, 100, 10)}</Text>
+              <Text color={c} bold>{`${l.pct}%`}</Text>
+              {l.resets && <Text color="subtle">{`resets ${l.resets}`}</Text>}
+            </Box>
+          )
+        })}
+        {m.usage.staleAgo !== undefined && <Text dimColor>{`as of ${ago(m.usage.staleAgo)} ago`}</Text>}
+      </Box>
+    )
 
     const run = m.run
     if (!run) {
@@ -418,6 +469,7 @@ export const register: Register = on => {
             <Text bold color="claude">⚙ drive-spec runs</Text>
             {refreshButton}
           </Box>
+          {usageLine}
           {m.error && <Text color="error" wrap="wrap">{m.error}</Text>}
           {m.runs.length === 0 && !m.error && <Text dimColor>No drive-spec run in this repo.</Text>}
           {m.runs.map(r => (
@@ -493,6 +545,7 @@ export const register: Register = on => {
           </Box>
           {refreshButton}
         </Box>
+        {usageLine}
         {run.title && <Text bold wrap="wrap">{run.title}</Text>}
         {m.error && <Text color="error" wrap="wrap">{m.error}</Text>}
 
