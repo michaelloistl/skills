@@ -597,6 +597,10 @@ class Build(Cli):
 
 
 class PlanCli(Cli):
+    def test_next_plans_a_spec_with_no_run_yet(self):
+        r = self.ds("next", 10)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "drive-spec plan 10"))
+
     def test_max_age_reuses_a_plan_read_within_it(self):
         first = self.ds("plan", 10, "--json", "--max-age", 60)
         self.assertEqual(first.returncode, 0, first.stderr)

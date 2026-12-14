@@ -25,7 +25,7 @@ Hand work to subagents through context pointers: the brief file the script wrote
 
 ## Steps
 
-1. **Resume or plan.** Run `drive-spec next <spec>` and run what it prints when it names a step below. Otherwise `drive-spec plan <spec>`: exit 2 refuses the spec, so report its reason and stop.
+1. **Resume or plan.** Run `drive-spec next <spec>` and run what it prints. A spec with no run yet gets `drive-spec plan <spec>`: exit 2 refuses the spec, so report its reason and stop; exit 0 goes on to step 2.
 
 2. **Build.** `drive-spec build <spec> [--base <branch>]`, in the background. It opens the spec worktree, then takes each ready slice in order: it launches an implementer agent on [`IMPLEMENTER.md`](IMPLEMENTER.md) in the spec worktree, checks its report and its commits, runs the verify gate, and sends a red back to the same agent until `maxReds` reds in a row; a red answered with no new commit halts at once. On green it pushes, opens the draft spec PR on the first slice, and closes the slice with a comment naming its commits. A change that deletes a test or edits a gate file must name it as a deviation. A halted slice resumes with a fresh agent that keeps the slice's start, so every commit since is judged and listed; resuming a halted run starts its count of reds afresh. Done when it exits 0 with `next: drive-spec review`.
 

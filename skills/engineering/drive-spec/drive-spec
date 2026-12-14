@@ -1214,7 +1214,7 @@ def cmd_finish(spec, outcome, why):
 
 
 def cmd_next(spec):
-    print(Run(spec).current().get("next") or f"drive-spec build {spec}")
+    print(Run(spec).current().get("next") or f"drive-spec plan {spec}")
     return 0
 
 
