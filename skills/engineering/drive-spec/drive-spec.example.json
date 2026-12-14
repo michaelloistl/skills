@@ -3,25 +3,8 @@
   "bootstrap": "yarn install --frozen-lockfile",
   "verify": "yarn typecheck && yarn test",
   "verifyTimeoutMinutes": 60,
-  "reviewRounds": 3,
-  "testDocPaths": ["test/*", "docs/*", "*.md", "*_test.*"],
-  "testDocRounds": 2,
-  "adrPaths": ["docs/adr/*.md"],
   "maxReds": 3,
-  "parallel": false,
-  "maxSlices": 5,
-  "localMaxParallel": 3,
-  "cloudMaxParallel": 2,
   "worktreeRoot": ".claude/worktrees",
-  "agent": ["claude", "-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "auto",
-            "--permission-prompts", "none"],
-  "agentResume": ["claude", "-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "auto",
-                  "--permission-prompts", "none", "--resume", "{session}"],
-  "models": {"implementer": "opus", "reviewer": "opus", "explorer": "sonnet", "merger": "sonnet",
-             "fixer": "sonnet", "qa": "sonnet"},
-  "runProof": "docs/agents/run-proof.md",
-  "localOnly": {
-    "label": "needs:desktop",
-    "proof": "docs/agents/desktop-proof.md"
-  }
+  "models": {"implementer": "opus", "reviewer": "opus", "fixer": "sonnet", "qa": "sonnet"},
+  "qa": true
 }

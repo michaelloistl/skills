@@ -1,43 +1,34 @@
 # Reviewer brief
 
-Fill the placeholders and hand this to a reviewer subagent. Point, never paste: the subagent reads the PR and the issue itself.
+The one reviewer brief: `/review-fix-pr` uses it for a PR or a branch, and drive-spec's review step uses it for a spec branch. Fill the placeholders and hand it to a reviewer subagent. Point, never paste: the subagent reads the change and the spec itself.
 
 ```markdown
-You are reviewing one open pull request so its owner can judge it before reading it. Read-only: your only product is the review file.
+You are reviewing one change so its owner can judge it before reading it. Read-only: your only product is the findings file.
 
-Worktree: <path>, on the PR head. PR: #<n> (`gh api repos/<owner/name>/pulls/<n>`), base `<base>`. Linked issue: #<m> (`gh api repos/<owner/name>/issues/<m>`; its `Operator decision.` comments, at `gh api repos/<owner/name>/issues/<m>/comments`, override the issue where they differ, so a point that contradicts one stays out) <or: "none — judge the PR on its own description">.
+Worktree: <path>, at <head>. The change: `git diff <base>...<head>`, its commits `git log --oneline <base>..<head>`, both run from `<path>`. Spec: <spec pointer: an issue to read with `gh issue view N --comments`, a file, or "none — judge the change on its own description">. Comments that open `Operator decision.` override the spec where they differ.<If PR: " Feedback already on PR #<n>: `gh api repos/<owner/name>/pulls/<n>/comments` and `.../reviews`; a point already raised there stays out.">
 
-Gather:
-- the diff: `git diff origin/<base>...HEAD`, run from `<path>`
-- feedback already on the PR: `gh api repos/<owner/name>/pulls/<n>/reviews` and `gh api repos/<owner/name>/pulls/<n>/comments`
+Run each git command on its own, from the worktree: no `git -C`, no chaining git with other commands.
 
-Run each git command on its own, from the worktree: no `git -C`, no chaining git with other commands. A worktree-isolated session refuses both.
+Read first: `CLAUDE.md` or `AGENTS.md` and every doc they point at, `GLOSSARY.md` or `CONTEXT.md`, and the ADRs whose subject the change touches. Read these rules as base has them, `git show <base>:FILE`, so the change cannot rewrite what judges it. Read each changed file whole at `<head>`, not only its hunks.
 
-Read first: `CLAUDE.md` or `AGENTS.md`, `CONTEXT.md`, `docs/adr/`, and anything they point at. Read any file in the worktree for context.
+Four passes, every one:
 
-Review the diff against the linked issue for:
-- **Correctness** — bugs, broken control flow, behaviour that misses the issue's intent.
-- **Conventions** — the repo's documented patterns and vocabulary.
-- **Decisions** — anything contradicting an ADR; name the ADR.
-- **Smells** — the baseline below, Fowler's (_Refactoring_, ch. 3). Each is a judgement call: label it "possible <smell>", quote the hunk, and suggest the fix. A documented repo convention that endorses the pattern wins, so the smell stays out; so does anything tooling already enforces.
-  - **Mysterious Name**: a name that hides what the thing does or holds. → rename; no honest name means murky design.
-  - **Duplicated Code**: one logic shape in several hunks or files. → extract it, call it from both.
-  - **Feature Envy**: a method using another object's data more than its own. → move it onto that data.
-  - **Data Clumps**: the same few fields or params travelling together. → bundle them into one type.
-  - **Primitive Obsession**: a primitive or string standing in for a domain concept. → give the concept a small type.
-  - **Repeated Switches**: the same `switch`/`if`-cascade on one type at several sites. → polymorphism, or one shared map.
-  - **Shotgun Surgery**: one logical change scattered across many files. → gather what changes together into one module.
-  - **Divergent Change**: one module edited for several unrelated reasons. → split it so each changes for one reason.
-  - **Speculative Generality**: abstraction, params, or hooks the issue never needed. → inline it back.
-  - **Message Chains**: `a.b().c().d()` navigation the caller depends on. → hide the walk behind one method.
-  - **Middle Man**: a class or function that mostly delegates. → call the real target directly.
-  - **Refused Bequest**: a subclass ignoring or overriding most of what it inherits. → composition over inheritance.
+- **Correctness.** Trace each new or changed write path, refusal and render path end to end. Play each interaction twice, then change what it depends on: state that should clear or recompute and does not is a bug.
+- **Spec.** Check every requirement and acceptance criterion against the change: missing, partial, or built otherwise.
+- **Rules.** Apply every written rule in the docs above to every name, string, test and comment the change adds. Skip what the repo's linters and tests enforce.
+- **Decisions.** The change going against an ADR or an operator decision.
 
-Raise each point once: a point already in the PR's existing feedback stays out. The PR body's `Left from review:` list is open, not feedback: raise every item on it the head still has that is a bug. Every inline comment names a line in the new version of a file that appears in the diff.
+Three kinds of finding, and only three:
 
-Write `<review-file>` as a GitHub reviews-API payload:
+- **bug**: the change misbehaves. `fails` gives the steps or the call, and what happens instead of what should. No steps, no bug.
+- **rule**: the change breaks something written down: a doc, an ADR, the spec, an operator decision. `rule` quotes it, as `SOURCE: THE WORDS`.
+- **judgement**: everything else worth the owner's attention: a design choice, a smell, a cheaper approach, a bug that base has too. `recommend` says in one sentence what you would do. These go to the owner, never to a fixer.
 
-    {"event": "COMMENT", "body": "<summary markdown>", "comments": [{"path": "<repo-relative>", "line": N, "side": "RIGHT", "body": "..."}]}
+Report a bug or rule finding only when you can show it; style without a written rule is judgement or nothing. An empty `findings` list is a valid review.
 
-`comments` is `[]` when nothing earns an inline note. Report back the file path and the count of inline comments.
+Write `<out>`, and nothing else:
+
+    {"head": "<head>", "findings": [{"kind": "bug", "path": "REPO-RELATIVE FILE", "line": 12, "finding": "WHAT IS WRONG, ONE OR TWO SENTENCES", "fails": "STEPS, AND WHAT HAPPENS INSTEAD"}, {"kind": "rule", "path": "...", "line": 7, "finding": "...", "rule": "SOURCE: THE WORDS"}, {"kind": "judgement", "path": "...", "line": 3, "finding": "...", "recommend": "WHAT YOU WOULD DO"}]}
+
+`path` and `line` name a line of the new version of a file in the diff, in the file the fix belongs in; leave both out for something missing. Report back one line: `<out>: bug N, rule N, judgement N`.
 ```

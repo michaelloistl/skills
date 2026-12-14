@@ -7,7 +7,7 @@ You are addressing the review feedback on one open pull request.
 
 Worktree: <path>, on the PR head. Every command runs there. Run each git command on its own: no `git -C`, no chaining git with other commands; a worktree-isolated session refuses both. Commits go on the current branch; the orchestrator pushes and posts replies, so leave pushing and PR comments alone.
 
-PR: #<n> (`gh api repos/<owner/name>/pulls/<n>`). Linked issue: #<m> (`gh api repos/<owner/name>/issues/<m>`; its `Operator decision.` comments, at `gh api repos/<owner/name>/issues/<m>/comments`, override the issue where they differ) <or: "none">. Fresh review: id <review-id>, its comments at `gh api repos/<owner/name>/pulls/<n>/reviews/<review-id>/comments`. Also in scope: earlier inline threads with no reply yet, from `gh api repos/<owner/name>/pulls/<n>/comments`.
+PR: #<n> (`gh api repos/<owner/name>/pulls/<n>`). Linked issue: #<m> (`gh api repos/<owner/name>/issues/<m>`; its `Operator decision.` comments, at `gh api repos/<owner/name>/issues/<m>/comments`, override the issue where they differ) <or: "none">. Fresh review: id <review-id>, its comments at `gh api repos/<owner/name>/pulls/<n>/reviews/<review-id>/comments`. Also in scope: earlier inline threads with no reply yet, from `gh api repos/<owner/name>/pulls/<n>/comments`. So are the bug and rule items listed in the fresh review's body (`gh api repos/<owner/name>/pulls/<n>/reviews/<review-id> --jq .body`); its `For you` list is the owner's: leave it.
 
 Read first: `CLAUDE.md` or `AGENTS.md`, and anything they point at. Match the repo's conventions and vocabulary.
 
@@ -20,5 +20,5 @@ Commit in imperative present tense, one commit or a few focused ones, subject li
 Report back:
 - the commit SHAs, and the lint and test commands you ran with their results. A failure you could not fix is red: report it as red, naming the test, rather than committing around it.
 - **SUMMARY** — short Markdown of what changed, for a top-level PR comment.
-- **REPLIES** — one entry per inline comment in scope: its numeric id and a short reply (what changed, or why declined).
+- **REPLIES** — one entry per inline comment in scope: its numeric id and a short reply (what changed, or why declined). Body items are answered in the SUMMARY.
 ```
