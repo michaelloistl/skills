@@ -166,6 +166,19 @@ class RenderTest(unittest.TestCase):
             self.assertEqual(v.cw(v.plain(line)), width, v.plain(line))
         return '\n'.join(v.plain(l) for l in lines), spans
 
+    def test_the_plan_limits_sit_under_the_header_in_the_run_and_the_picker(self):
+        usage = {'at': NOW, 'rate_limits': {'five_hour': {'used_percentage': 48.4, 'resets_at': NOW + 3600},
+                                            'seven_day': {'used_percentage': 85, 'resets_at': NOW + 86400}}}
+        for picking in (False, True):
+            out, _ = self.text(self.model(usage=usage, picking=picking))
+            row = out.splitlines()[1]
+            self.assertIn('session ▰▰▰▰▰▱▱▱▱▱ 48%', row)
+            self.assertIn('week ▰▰▰▰▰▰▰▰▱▱ 85%', row)
+        stale = {'at': NOW - 3600, 'rate_limits': {'five_hour': {'used_percentage': 90, 'resets_at': NOW - 60}}}
+        self.assertIn('0% resets', self.text(self.model(usage=stale))[0].splitlines()[1])
+        self.assertIn('as of 1h00m ago', self.text(self.model(usage=stale))[0].splitlines()[1])
+        self.assertNotIn('session', self.text(self.model())[0].splitlines()[1])
+
     def test_run_view_shows_run_steps_progress_and_slice_cards(self):
         out, spans = self.text(self.model(), 90)
         self.assertIn('spec #7', out)
@@ -368,6 +381,25 @@ class HelpersTest(unittest.TestCase):
     def test_tail_splits_below_this_pane_into_the_timeline(self):
         self.assertEqual(v.tail_argv('/l', 'block:me')[:4], ['rex', 'split', '-b', 'block:me'])
         self.assertEqual(v.tail_argv('/l', None)[-2:], ['--timeline', '/l'])
+
+
+class AccountTest(unittest.TestCase):
+    def test_the_followed_process_names_the_account_else_the_runs_session(self):
+        home = tempfile.mkdtemp()
+        main, on = os.path.join(home, '.claude'), os.path.join(home, '.claude-on')
+        for d in (main, on):
+            os.makedirs(os.path.join(d, 'sessions'))
+        open(os.path.join(main, 'sessions', '42.json'), 'w').close()
+        os.makedirs(os.path.join(on, 'projects', '-r'))
+        open(os.path.join(on, 'projects', '-r', 'abc.jsonl'), 'w').close()
+        with open(os.path.join(on, 'rate-limits.json'), 'w') as f:
+            json.dump({'at': 1}, f)
+        self.assertEqual(v.account_config(42, 'abc', [main, on]), main)
+        self.assertEqual(v.account_config(7, 'abc', [main, on]), on)
+        self.assertIsNone(v.account_config(None, None, [main, on]))
+        self.assertEqual(v.read_usage(on), {'at': 1})
+        self.assertIsNone(v.read_usage(main))
+        self.assertIsNone(v.read_usage(None))
 
 
 class TimelineTest(unittest.TestCase):

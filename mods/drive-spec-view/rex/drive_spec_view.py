@@ -10,6 +10,7 @@ Read-only. Reads only this machine: the run's status file, notes and agent logs,
 
 import argparse
 import base64
+import glob
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import tty
 import unicodedata
 from datetime import datetime
 
+CLAUDE = os.path.expanduser('~/.claude')  # the default config folder; others are CLAUDE_CONFIG_DIRs like ~/.claude-on
 STATUS_S = 2
 FOLLOW_S = 5
 DISPATCH_S = 10
@@ -375,6 +377,40 @@ def focus_pane(pane, call=None):
     call([*rex, 'do', 'session.select', f'session_id={target["session_id"]}', f'window_id={target["window_id"]}'])
 
 
+def config_dirs():
+    """Every Claude config folder on this machine: `~/.claude`, `$CLAUDE_CONFIG_DIR`, and each `~/.claude-*` with
+    sessions, one per account."""
+    dirs = [CLAUDE, os.environ.get('CLAUDE_CONFIG_DIR') or ''] + sorted(glob.glob(CLAUDE + '-*'))
+    out = []
+    for d in dirs:
+        if d and os.path.isdir(os.path.join(d, 'sessions')) and d not in out:
+            out.append(d)
+    return out
+
+
+def account_config(pid=None, session_id=None, configs=None):
+    """The config folder, so account, of the followed pane's Claude process (`<config>/sessions/<pid>.json`), else
+    of the run's session (`<config>/projects/*/<session_id>.jsonl`), else None."""
+    configs = config_dirs() if configs is None else configs
+    for config in configs if pid else []:
+        if os.path.isfile(os.path.join(config, 'sessions', f'{pid}.json')):
+            return config
+    for config in configs if session_id else []:
+        if glob.glob(os.path.join(config, 'projects', '*', f'{glob.escape(session_id)}.jsonl')):
+            return config
+    return None
+
+
+def read_usage(config):
+    """An account's plan usage as its Claude Code status line last saw it, from `<config>/rate-limits.json`:
+    `{rate_limits: {five_hour, seven_day}, at}`, else None. chief-of-staff-view's `save-rate-limits.sh` writes it."""
+    try:
+        with open(os.path.join(config, 'rate-limits.json')) as f:
+            return json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def tail_argv(log, block):
     return ['rex', 'split', *(['-b', block] if block else []), '--split=below', '--ratio', '40', '--focus=false',
             '--', sys.executable, os.path.abspath(__file__), '--timeline', log]
@@ -683,6 +719,29 @@ def bar(done, total, width=12):
     return '▰' * filled + '▱' * (cells - filled)
 
 
+def usage_line(usage, width, now):
+    """The plan's limits: the current 5-hour session and this week, each a bar, the share used and when it resets."""
+    limits = (usage or {}).get('rate_limits') or {}
+    segs = [Seg('   ')]
+    for name, key, fmt in (('session', 'five_hour', '%H:%M'), ('week', 'seven_day', '%a %H:%M')):
+        lim = limits.get(key)
+        if not lim:
+            continue
+        resets = lim.get('resets_at') or 0
+        pct = 0 if resets and resets < now else round(lim.get('used_percentage') or 0)
+        color = 'success' if pct < 50 else 'warning' if pct < 80 else 'error'
+        segs += [Seg(f'{name} ', fg='subtle', bold=True), Seg(bar(pct, 100, 10), fg=color),
+                 Seg(f' {pct}%', fg=color, bold=True),
+                 Seg(f' resets {time.strftime(fmt, time.localtime(resets))}' if resets else '', fg='subtle'),
+                 Seg('   ')]
+    if len(segs) == 1:
+        return None
+    at = (usage or {}).get('at') or now
+    if now - at > 15 * 60:  # the status line hasn't drawn in a while: say how old the numbers are
+        segs.append(Seg(f'as of {ago(now - at)} ago', dim=True))
+    return fit(segs, width)
+
+
 def blank(width):
     return fit([], width)
 
@@ -813,6 +872,7 @@ def render_run(model, width):
                   *pr_head,
                   Seg('', fill=True), Seg('↻ loading… ' if model['loading'] else '↻ ', dim=True, hit=('refresh',))],
                  width)]
+    lines += [x for x in [usage_line(model.get('usage'), width, now)] if x]
     for t in wrap(title, width - 4, 2):
         lines.append(fit([Seg('   ' + t, bold=True)], width))
     lines.append(fit([Seg('   ◎ ' + model['following'], dim=True, flex=True)], width))
@@ -884,6 +944,7 @@ def render_run(model, width):
 def render_picker(model, width):
     lines = [fit([Seg(' ⚙ ', fg='claude', bold=True), Seg('drive-spec runs', fg='claude', bold=True),
                   Seg('', fill=True), Seg('↻ ', dim=True, hit=('refresh',))], width),
+             *[x for x in [usage_line(model.get('usage'), width, model['now'])] if x],
              fit([Seg('   ◎ ' + model['following'], dim=True, flex=True)], width),
              blank(width)]
     head = len(lines)
@@ -1008,6 +1069,7 @@ class App:
         self.plan_forced = False
         self.pick_open = False  # the picker opened with s
         self.log_choice = []  # slices `l` asks between, while it asks
+        self.pane_pid = None  # the followed pane's foreground process: its Claude account's usage shows
         self.model = {'spec': None, 'status': None, 'plan': None, 'slices': [], 'picker': [], 'picking': False,
                       'selected': None, 'strip': [], 'prs': {}, 'following': 'starting…', 'loading': False, 'error': None, 'now': time.time()}
         self.scroll, self.follow_selection = 0, False  # scroll to the selection only once it is moved
@@ -1024,7 +1086,7 @@ class App:
     # ── sources
 
     def follow(self):
-        cwd, lost = self.cwd, ''
+        cwd, lost, pid = self.cwd, '', None
         if self.block:
             try:
                 args = {'block_id': self.block, 'method': 'process'}
@@ -1032,12 +1094,13 @@ class App:
                 pwd = None if (process.get('foreground') or {}).get('cwd') else \
                     rex_call('block.method', {**args, 'method': 'pwd'}, self.session or self.block)
                 cwd = block_cwd(process, pwd) or cwd
+                pid = (process.get('foreground') or {}).get('pid')
             except (RuntimeError, ValueError) as err:
                 lost = f'lost the followed pane: {err}'
         common = common_dir_of(cwd)
         with self.lock:
             changed = common != self.common
-            self.cwd, self.common, self.lost = cwd, common, lost
+            self.cwd, self.common, self.lost, self.pane_pid = cwd, common, lost, pid
         if changed:
             self.last_dispatch = 0.0
 
@@ -1155,6 +1218,7 @@ class App:
             m['status'] = r
             m['picking'] = self.pick_open or spec is None
             m['now'] = now
+            m['usage'] = read_usage(account_config(self.pane_pid, (r or {}).get('session_id')))
             due = r and plan_due(self.plan_for == spec, m['plan'], self.plan_failed, self.last_plan, now)
             common = r['common'] if r else None
             urls = {x.get('pr_url') for x in [r or {}, *strip]} - {None, ''}
