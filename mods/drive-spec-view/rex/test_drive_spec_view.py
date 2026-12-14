@@ -365,9 +365,50 @@ class HelpersTest(unittest.TestCase):
             open(os.path.join(d, 'drive-spec', 'status', name), 'w').close()
         self.assertEqual(list(v.status_files(d)), [3])
 
-    def test_tail_splits_below_this_pane(self):
+    def test_tail_splits_below_this_pane_into_the_timeline(self):
         self.assertEqual(v.tail_argv('/l', 'block:me')[:4], ['rex', 'split', '-b', 'block:me'])
-        self.assertEqual(v.tail_argv('/l', None)[-1], '/l')
+        self.assertEqual(v.tail_argv('/l', None)[-2:], ['--timeline', '/l'])
+
+
+class TimelineTest(unittest.TestCase):
+    def events(self, *lines):
+        t = v.Timeline()
+        return [ev for e in lines for ev in t.events(e)]
+
+    def test_reads_sessions_tools_words_errors_and_skills_in_order(self):
+        init = {'type': 'system', 'subtype': 'init', 'session_id': 'abcdef123456', 'model': 'opus'}
+        said = {'type': 'assistant', 'message': {'content': [
+            {'type': 'thinking', 'thinking': 'x'}, {'type': 'text', 'text': 'Writing the tests.'},
+            {'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'cd /r/.claude/worktrees/spec-4; bin/rails test'}}]}}
+        failed = {'type': 'user', 'message': {'content': [
+            {'type': 'tool_result', 'is_error': True, 'content': [{'type': 'text', 'text': 'exit 1\nboom'}]},
+            {'type': 'tool_result', 'content': 'fine'}]}}
+        skill = {'type': 'user', 'message': {'content': [{'type': 'text', 'text': 'Base directory for this skill: /s/tdd\n# TDD'}]}}
+        noise = {'type': 'system', 'subtype': 'thinking_tokens'}
+        self.assertEqual(self.events(init, said, failed, skill, noise, init), [
+            ('start', 'session abcdef12 · opus'), ('says', 'Writing the tests.'), ('tool', 'Bash bin/rails test'),
+            ('error', 'exit 1 boom'), ('skill', 'tdd'), ('resume', 'session abcdef12 · opus')])
+
+    def test_only_background_tasks_show(self):
+        fg = {'type': 'system', 'subtype': 'task_started', 'task_id': 'a', 'description': 'ls'}
+        bg = {'type': 'system', 'subtype': 'task_started', 'task_id': 'b', 'description': 'rails test', 'is_backgrounded': True}
+        end = [{'type': 'system', 'subtype': 'task_notification', 'task_id': t, 'status': 'completed', 'summary': 's'}
+               for t in 'ab']
+        self.assertEqual(self.events(fg, bg, *end), [('bg', 'rails test'), ('bg completed', 's')])
+
+    def test_the_result_gives_time_cost_and_the_report_summary(self):
+        result = {'type': 'result', 'duration_ms': 410059, 'total_cost_usd': 2.0683, 'usage': {'output_tokens': 21835},
+                  'result': 'Done.\n<report>{"done": true, "summary": "Added the total."}</report>'}
+        self.assertEqual(self.events(result), [('done', '6m50s · $2.07 · 21.8k out — Added the total.')])
+        self.assertEqual(self.events({'type': 'result', 'is_error': True})[0][0], 'failed')
+
+    def test_lines_carry_the_local_time_and_wrap_under_the_text(self):
+        when = v.event_time({'written_at': '2026-12-14T17:15:55.381Z'})
+        lines = v.timeline_lines(when, 'says', 'word ' * 40, 50, colour=False)
+        self.assertEqual(lines[0][:19], when.strftime('%H:%M:%S') + '  says     ')
+        self.assertTrue(all(line.startswith(' ' * 19) for line in lines[1:]))
+        self.assertEqual(len(v.timeline_lines(when, 'tool', 'x ' * 100, 50, colour=False)), 1)
+        self.assertTrue(v.timeline_lines(None, 'tool', 'x', 50, colour=False)[0].startswith('--:--:--'))
 
 
 if __name__ == '__main__':

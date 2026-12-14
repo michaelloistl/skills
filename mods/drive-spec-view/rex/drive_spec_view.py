@@ -121,7 +121,10 @@ def tool_summary(name, inp):
     """One line for a tool call: its name and the input that says most about it."""
     inp = inp if isinstance(inp, dict) else {}
     if name == 'Bash':
-        arg = inp.get('description') or inp.get('command') or ''
+        arg = inp.get('description') or ''
+        if not arg:
+            arg = re.sub(r'^\s*cd\s+\S+\s*(?:;|&&)\s*', '', inp.get('command') or '')
+            arg = re.sub(r'\S*/\.claude/worktrees/[^/\s]+/?', '', arg)
     elif name in ('Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'):
         arg = inp.get('file_path') or inp.get('notebook_path') or ''
         arg = re.sub(r'^.*?/\.claude/worktrees/[^/]+/', '', arg)
@@ -374,7 +377,169 @@ def focus_pane(pane, call=None):
 
 def tail_argv(log, block):
     return ['rex', 'split', *(['-b', block] if block else []), '--split=below', '--ratio', '40', '--focus=false',
-            '--', 'tail', '-n', '200', '-F', log]
+            '--', sys.executable, os.path.abspath(__file__), '--timeline', log]
+
+
+# ── timeline: an agent's stream-json log as timestamped events ──────────────
+
+def event_time(e):
+    """The local datetime of a log line's `written_at`, or None."""
+    stamp = e.get('written_at') if isinstance(e, dict) else None
+    try:
+        return datetime.fromisoformat(stamp.replace('Z', '+00:00')).astimezone() if stamp else None
+    except ValueError:
+        return None
+
+
+def report_summary(text):
+    """The `summary` of the `<report>` an agent's final message carries, or ''."""
+    m = re.search(r'<report>(.*?)</report>', text or '', re.S)
+    try:
+        return json.loads(m.group(1)).get('summary') or '' if m else ''
+    except (ValueError, AttributeError):
+        return ''
+
+
+def span(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return f'{seconds}s'
+    if seconds < 3600:
+        return f'{seconds // 60}m{seconds % 60:02d}s'
+    return f'{seconds // 3600}h{seconds % 3600 // 60:02d}m'
+
+
+class Timeline:
+    """Turns stream-json lines into (kind, text) events, keeping what earlier lines said (sessions, background tasks)."""
+
+    def __init__(self):
+        self.sessions = 0
+        self.background = set()
+
+    def events(self, e):
+        if not isinstance(e, dict):
+            return []
+        kind, sub = e.get('type'), e.get('subtype')
+        if kind == 'system' and sub == 'init':
+            self.sessions += 1
+            label = 'start' if self.sessions == 1 else 'resume'
+            return [(label, f"session {str(e.get('session_id') or '')[:8]} · {e.get('model') or ''}".strip(' ·'))]
+        if kind == 'system' and sub == 'task_started' and e.get('is_backgrounded'):
+            self.background.add(e.get('task_id'))
+            return [('bg', ' '.join(str(e.get('description') or '').split()))]
+        if kind == 'system' and sub == 'task_notification' and e.get('task_id') in self.background:
+            return [('bg ' + str(e.get('status') or 'done'), ' '.join(str(e.get('summary') or '').split()))]
+        if kind == 'result':
+            bits = [span((e.get('duration_ms') or 0) / 1000)]
+            if e.get('total_cost_usd') is not None:
+                bits.append(f"${e['total_cost_usd']:.2f}")
+            out = ((e.get('usage') or {}).get('output_tokens'))
+            if out:
+                bits.append(f'{out / 1000:.1f}k out')
+            summary = report_summary(e.get('result'))
+            return [('failed' if e.get('is_error') else 'done', ' · '.join(bits) + (f' — {summary}' if summary else ''))]
+        if kind not in ('assistant', 'user'):
+            return []
+        content = (e.get('message') or {}).get('content')
+        if isinstance(content, str):
+            content = [{'type': 'text', 'text': content}]
+        out = []
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict):
+                continue
+            t = b.get('type')
+            if kind == 'assistant' and t == 'tool_use':
+                out.append(('tool', tool_summary(b.get('name') or '?', b.get('input'))))
+            elif kind == 'assistant' and t == 'text' and b.get('text', '').strip():
+                out.append(('says', b['text'].strip()))
+            elif kind == 'user' and t == 'tool_result' and b.get('is_error'):
+                body = b.get('content')
+                if isinstance(body, list):
+                    body = ' '.join(x.get('text', '') for x in body if isinstance(x, dict))
+                out.append(('error', ' '.join(str(body or '').split())))
+            elif kind == 'user' and t == 'text' and b.get('text', '').strip():
+                text = b['text'].strip()
+                m = re.match(r'Base directory for this skill: \S*/([^/\s]+)', text)
+                out.append(('skill', m.group(1)) if m else ('prompt', text))
+        return out
+
+
+TIMELINE_COLOURS = {'start': '1;36', 'resume': '1;36', 'tool': '34', 'says': '0', 'error': '31', 'skill': '35',
+                    'prompt': '1;33', 'bg': '36', 'done': '1;32', 'failed': '1;31'}
+TIMELINE_MAX_LINES = {'says': 6, 'prompt': 4, 'error': 3, 'done': 8}
+
+
+def timeline_lines(when, kind, text, width, colour=True):
+    """One event as terminal lines: `HH:MM:SS  kind    text`, the text wrapped under itself."""
+    import textwrap
+    stamp = when.strftime('%H:%M:%S') if when else '--:--:--'
+    lead = 10 + 9
+    body = textwrap.wrap(' '.join(text.split()) if kind != 'says' else text.replace('\n', ' '), max(width - lead, 20)) or ['']
+    cap = TIMELINE_MAX_LINES.get(kind, 1)
+    if len(body) > cap:
+        body = body[:cap]
+        body[-1] = body[-1][:max(width - lead - 1, 19)] + '…'
+    code = TIMELINE_COLOURS.get(kind.split()[0], '0')
+    paint = (lambda c, s: f'\033[{c}m{s}\033[0m') if colour else (lambda c, s: s)
+    first = f"{paint('2', stamp)}  {paint(code, kind.ljust(8)[:8])} {body[0]}"
+    return [first] + [' ' * lead + line for line in body[1:]]
+
+
+def follow_timeline(path, poll=1.0):
+    """Print the log at `path` as a timeline and keep following it, with a footer saying how long since the last event."""
+    tty_out = sys.stdout.isatty()
+    timeline, last, finished, pos, buf, inode = Timeline(), None, False, 0, '', None
+    print(f'\033[1m{os.path.basename(path)}\033[0m  \033[2m{path}\033[0m' if tty_out else path)
+    footer, live = False, False
+    try:
+        while True:
+            try:
+                st = os.stat(path)
+            except OSError:
+                st = None
+            if st and (st.st_ino != inode or st.st_size < pos):
+                inode, pos, buf, live = st.st_ino, 0, '', False
+            chunk = ''
+            if st and st.st_size > pos:
+                with open(path, encoding='utf-8', errors='replace') as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                    pos = f.tell()
+            buf += chunk
+            *whole, buf = buf.split('\n')
+            width = shutil.get_terminal_size((100, 20)).columns
+            out = []
+            for line in whole:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                # Only some lines carry `written_at`: the backlog takes the last one before, a live line its arrival.
+                last = event_time(e) or (datetime.now().astimezone() if live else last)
+                for kind, text in timeline.events(e):
+                    finished = kind in ('done', 'failed')
+                    if kind in ('start', 'resume'):
+                        finished = False
+                    out += timeline_lines(last, kind, text, width, tty_out)
+            if out and footer:
+                sys.stdout.write('\r\033[K')
+                footer = False
+            for line in out:
+                sys.stdout.write(line + '\n')
+            live = True
+            if tty_out:
+                now = datetime.now().astimezone()
+                if last:
+                    state = 'finished' if finished else 'last event'
+                    note = f"{state} {last.strftime('%H:%M:%S')} · {span((now - last).total_seconds())} ago"
+                else:
+                    note = 'waiting for the log' if not st else 'no events yet'
+                sys.stdout.write(f'\r\033[K\033[2m── {note} ──\033[0m')
+                footer = True
+            sys.stdout.flush()
+            time.sleep(poll)
+    except KeyboardInterrupt:
+        sys.stdout.write('\n')
 
 
 # ── drawing ─────────────────────────────────────────────────────────────────
@@ -1267,7 +1432,11 @@ def main():
     ap.add_argument('--block', help='the Rex block to follow: the run it drives')
     ap.add_argument('--session', default=os.environ.get('REX_SESSION'), help='the Rex session holding --block')
     ap.add_argument('--repos', help='more repo folders whose runs the picker lists, comma-separated')
+    ap.add_argument('--timeline', metavar='LOG', help="follow an agent's stream-json log as a timestamped timeline")
     args = ap.parse_args()
+    if args.timeline:
+        follow_timeline(args.timeline)
+        return
     repos = [os.path.abspath(os.path.expanduser(r.strip())) for r in (args.repos or '').split(',') if r.strip()]
     App(args.block, args.session, repos).main()
 
