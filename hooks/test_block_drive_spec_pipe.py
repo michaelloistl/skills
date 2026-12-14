@@ -17,21 +17,23 @@ def denied(command):
 class BlockDriveSpecPipe(unittest.TestCase):
     def test_denies_piping_the_output(self):
         for command in (
-            "D=/x/drive-spec/drive-spec; $D open 3035 --base develop 2>&1 | tail -15 && $D preview 3035",
-            '/x/drive-spec confirm 3035 2>&1 | tail -5; echo "exit ${pipestatus[1]}"',
-            "D=/x/drive-spec; ${D} frontier 10 |& tee x",
+            "D=/x/drive-spec/drive-spec; $D build 3035 --base develop 2>&1 | tail -15 && $D review 3035",
+            '/x/drive-spec qa 3035 2>&1 | tail -5; echo "exit ${pipestatus[1]}"',
+            "D=/x/drive-spec; ${D} finish 10 done |& tee x",
             "./drive-spec plan 10 --json | jq .slices",
+            "drive-spec build 12 | tail -5",
+            "drive-spec verify 12 | tail -5",
         ):
             self.assertTrue(denied(command), command)
 
     def test_allows_stdin_and_plain_runs(self):
         for command in (
-            'echo "Deviations: none" | /x/drive-spec integrate 3035 3036 --deviations -',
-            "cat <<EOF | $D reviewed 3035 --left -\n- a | b\nEOF",
-            'D=/x/drive-spec; $D halt 10 11 "gate | red"',
+            'echo "CSV" | /x/drive-spec ask 3035 -',
+            "cat <<EOF | $D ask 3035 -\n- a | b\nEOF",
+            'D=/x/drive-spec; $D finish 10 halted --why "gate | red"',
             "D=/x/drive-spec; $D plan 10 --json || echo failed",
             "drive-spec --help | head",
-            "~/.claude-on/skills/drive-spec/drive-spec answered --help 2>&1 | head -20",
+            "~/.claude-on/skills/drive-spec/drive-spec review --help 2>&1 | head -20",
             "./drive-spec ask -h | sed -n 1,5p",
             "git log | tail",
             "python3 - <<'PY'\ns = 'run `drive-spec verify` and quote it'\nPY\nrg -n \"a|b\" x",

@@ -7,7 +7,7 @@ You are fixing the review findings on a spec branch.
 
 Worktree: <path>, on the spec branch. Every command runs there. Commit on the current branch; leave pushing to the orchestrator. Spec: #<spec> (`gh issue view <spec> --comments`).
 
-Findings: `<findings>`. Fix every `bug` and `rule` finding; leave `judgement` findings alone, they go to the operator. Decline a finding only when it is wrong, and say why. Test-first where a test can exist. Change only what a finding asks for.
+Findings: `<findings>`. Fix every `bug` and `rule` finding; leave `judgement` findings alone, they go to the operator. Decline a finding only when it is wrong: set its `"declined"` in the findings file to your reason, one sentence. Test-first where a test can exist. Change only what a finding asks for.
 
 Read first: `CLAUDE.md` or `AGENTS.md`, and every doc they point at. Before you finish, run the repo's lint command and the tests of everything you changed until both pass, and commit everything.
 

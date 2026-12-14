@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 # PreToolUse/Bash guard: block piping a drive-spec command's output (`drive-spec build … | tail`). Its exit code is
-# the verdict (2 refused, 3 conflict, 4 red, 5 inbox notes, 6 still running), and a pipe hands the shell the last stage's exit
-# instead, so a refusal reads as success and the next command runs on. Piping into it (`… | drive-spec integrate`)
-# stays allowed: that is its stdin.
+# the verdict (2 refused, 3 halted, 4 red), and a pipe hands the shell the last stage's exit instead, so a refusal
+# reads as success and the next command runs on. Piping into it stays allowed: that is its stdin.
 import json
 import re
 import sys
 
-COMMANDS = ("plan|gate|verify|integrate|land|progress|frontier|start|halt|open|preview|explore|explored|review"
-            "|reviewed|confirm|cleanup|finish|ask|answered|next")
+COMMANDS = "plan|build|verify|review|qa|ask|finish|next"
 
 cmd = json.load(sys.stdin).get("tool_input", {}).get("command") or ""
 # A heredoc's body is text fed to a command, not shell: drop it, keeping the line that opens it.
@@ -58,7 +56,6 @@ for m in re.finditer(rf"{START}(?:{callee})\s+(?:{COMMANDS})\b", cmd, re.M):
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
             "permissionDecisionReason": (
                 "This pipes a drive-spec command's output, so the shell reports the last stage's exit code instead "
-                "of drive-spec's, and that code is the verdict: 2 refused, 3 conflict, 4 red, 5 inbox notes to act "
-                "on. Run it bare, with nothing piped after it: its output is short. Feeding it stdin "
-                "(`… | drive-spec integrate … --deviations -`) stays allowed.")}}))
+                "of drive-spec's, and that code is the verdict: 2 refused, 3 halted, 4 red. Run it bare, with "
+                "nothing piped after it: its output is short. Feeding it stdin stays allowed.")}}))
         break

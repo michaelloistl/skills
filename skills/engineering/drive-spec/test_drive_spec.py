@@ -378,6 +378,21 @@ elif mode == "dirty":
     else:
         os.remove("stray.txt")
     text = report()
+elif mode == "red-no-fix":
+    if not session:
+        commit("RED")
+elif mode == "fix":
+    if os.path.exists("RED"):
+        git("rm", "-q", "RED"); git("commit", "-qm", "Remove RED")
+    commit(f"slice-{m}.txt")
+elif mode == "peek":
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    open(os.path.join(fix, "peek.json"), "w").write(open(os.path.join(common, "drive-spec", "status", "spec-10.json")).read())
+    commit(f"slice-{m}.txt")
+elif mode == "touches-gate-silent":
+    if not session:
+        commit("gate.sh", "true && true\n")
+    text = report()
 elif mode == "touches-gate":
     if not session:
         commit("gate.sh", "true && true\n")
@@ -533,6 +548,45 @@ class Build(Cli):
         landed = json.loads((self.notes / "landed.json").read_text())
         self.assertEqual(landed[0]["deviations"], ["gate.sh: the slice needs a second gate step"])
 
+    def test_a_red_answered_with_no_new_commit_halts(self):
+        self.mode(11, "red-no-fix")
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.spawns(11), ["start", "resume"])
+        self.assertIn("no new commit", self.comments(10)[-1])
+
+    def test_a_run_resumed_after_max_reds_verifies_again_and_lands_unblocked(self):
+        self.config({"verify": GATE, "maxReds": 2})
+        self.mode(11, "always-red")
+        self.assertEqual(self.ds("build", 10).returncode, 3)
+        self.mode(11, "fix")
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st = self.load()
+        self.assertEqual(st["issues"]["11"]["state"], "closed")
+        self.assertNotIn("agent:blocked", st["issues"]["11"]["labels"])
+
+    def test_a_resumed_halt_still_judges_the_commits_made_before_it(self):
+        self.config({"verify": GATE + " && sh gate.sh"})
+        (self.repo / "gate.sh").write_text("true\n")
+        self.git(self.repo, "add", "gate.sh")
+        self.git(self.repo, "commit", "-qm", "Add gate.sh")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.mode(11, "touches-gate-silent")
+        self.assertEqual(self.ds("build", 10).returncode, 3)
+        self.mode(11, "ok")
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("gate.sh (a gate file, changed)", self.comments(10)[-1])
+        self.assertEqual(self.load()["issues"]["11"]["state"], "open")
+
+    def test_the_agents_map_names_the_running_agent_until_it_lands(self):
+        self.mode(11, "peek")
+        self.assertEqual(self.ds("build", 10).returncode, 0)
+        agent = json.loads((self.tmp / "peek.json").read_text())["agents"]["11"]
+        self.assertEqual((agent["role"], agent["log"]), ("implementer", str(self.notes / "logs" / "agent-11.log")))
+        self.assertNotIn("agents", self.status())
+
     def test_resumes_a_halted_run_where_it_stopped(self):
         self.mode(11, "stuck")
         self.assertEqual(self.ds("build", 10).returncode, 3)
@@ -540,6 +594,16 @@ class Build(Cli):
         r = self.ds("build", 10)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.load()["issues"]["12"]["state"], "closed")
+
+
+class PlanCli(Cli):
+    def test_max_age_reuses_a_plan_read_within_it(self):
+        first = self.ds("plan", 10, "--json", "--max-age", 60)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        calls = len(self.load()["calls"])
+        second = self.ds("plan", 10, "--json", "--max-age", 60)
+        self.assertEqual((second.returncode, second.stdout), (0, first.stdout))
+        self.assertEqual(len(self.load()["calls"]), calls)
 
 
 class Verify(Cli):
@@ -550,6 +614,17 @@ class Verify(Cli):
         self.assertEqual(r.returncode, 0)
         self.assertIn("(already verified)", r.stdout)
         self.assertEqual(self.gate_runs(), 1)
+
+    def test_refuses_while_another_command_runs_on_the_spec(self):
+        import fcntl
+        lock = self.repo / ".git" / "drive-spec" / "spec-10" / "lock"
+        lock.parent.mkdir(parents=True)
+        with open(lock, "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            r = self.ds("verify", 10)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("runs on spec-10", r.stderr)
+        self.assertEqual(self.gate_runs(), 0)
 
     def test_refuses_uncommitted_changes(self):
         (self.repo / "README").write_text("changed\n")
@@ -589,6 +664,44 @@ class Review(Cli):
         self.assertFalse(self.wt.exists())
         self.assertEqual(self.status()["state"], "done")
 
+    def test_a_finding_the_fixer_declines_goes_to_the_operator(self):
+        self.ds("review", 10)
+        bug = {"kind": "bug", "path": "slice-11.txt", "line": 1, "fails": "x"}
+        self.findings(dict(bug, finding="One."), dict(bug, finding="Two."), dict(bug, finding="Three."))
+        self.ds("review", 10)
+        out = next((self.notes / "review").glob("findings-*.json"))
+        data = json.loads(out.read_text())
+        data["findings"][2]["declined"] = "it is how the spec asks for it"
+        out.write_text(json.dumps(data))
+        (self.wt / "slice-11.txt").write_text("fixed\n")
+        self.git(self.wt, "commit", "-qam", "Fix the slice")
+        r = self.ds("review", 10)
+        self.assertIn("review done: 2 bug and rule finding(s) fixed, 1 judgement call(s) left", r.stdout)
+        self.assertEqual(self.ds("finish", 10, "done").returncode, 0)
+        self.assertIn("Declined by the fixer: Three. (it is how the spec asks for it)", self.load()["pulls"][0]["body"])
+
+    def test_review_runs_again_once_head_moves_past_the_reviewed_head(self):
+        self.ds("review", 10)
+        self.findings()
+        self.assertIn("review done", self.ds("review", 10).stdout)
+        (self.wt / "late.txt").write_text("x\n")
+        self.git(self.wt, "add", "late.txt")
+        self.git(self.wt, "commit", "-qm", "Add a late slice")
+        self.assertEqual(self.ds("finish", 10, "done").returncode, 2)
+        self.assertIn("reviewer subagent", self.ds("review", 10).stdout)
+
+    def test_review_verifies_the_merged_head_before_the_reviewer(self):
+        (self.repo / "RED").write_text("x\n")
+        self.git(self.repo, "add", "RED")
+        self.git(self.repo, "commit", "-qm", "Break main")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        runs = self.gate_runs()
+        r = self.ds("review", 10)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("reviewer subagent", r.stdout)
+        self.assertEqual(self.gate_runs(), runs + 1)
+        self.assertIn("red after merging origin/main", self.comments(10)[-1])
+
     def test_a_clean_review_needs_no_fixer(self):
         self.ds("review", 10)
         self.findings()
@@ -605,6 +718,14 @@ class Review(Cli):
         self.assertEqual(r.returncode, 3)
         self.assertIn("drive-spec asks: CSV or XLSX?", self.comments(10)[-1])
         self.assertEqual(self.ds("next", 10).stdout.strip(), "/drive-spec 10")
+        st = self.status()
+        self.assertEqual((st["state"], st["question"], st["question_blocking"]), ("waiting", "CSV or XLSX?", True))
+        dispatch = ds.HERE.parent / "dispatch" / "dispatch"
+        env = dict({k: v for k, v in self.env.items() if k not in ("HERDR_ENV", "REX_SESSION")},
+                   XDG_STATE_HOME=str(self.tmp / "state"), DISPATCH_MUX="")
+        rows = json.loads(subprocess.run([sys.executable, str(dispatch), "--repo", str(self.repo), "status", "--json"],
+                                         cwd=self.repo, env=env, capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(next(r for r in rows if str(r["spec"]) == "10")["attention"], "ASK")
 
 
 if __name__ == "__main__":

@@ -6,21 +6,21 @@ Builds a spec issue's slices one at a time on one spec branch, then reviews, QAs
 
 | Command | Does |
 |---|---|
-| `plan <spec> [--json]` | slices in build order, each `closed`, `waiting` on an open issue outside the spec, or `todo`; exit 2 refuses the spec |
+| `plan <spec> [--json] [--max-age S]` | slices in build order, each `closed`, `waiting` on an open issue outside the spec, or `todo`; exit 2 refuses the spec; `--max-age` reuses the last plan read when younger than S seconds |
 | `build <spec> [--base B]` | opens the spec worktree, then per slice: implementer agent, report check, gate, push, close; exit 3 halts |
 | `verify <spec>` | the gate on the spec worktree's HEAD |
 | `verify <name> <worktree> --gate G` | any gate on any worktree, as `/review-fix-pr` runs it |
-| `review <spec> [--none-fixed]` | one review pass: reviewer brief, fixer brief, gate on the fix |
+| `review <spec> [--none-fixed]` | one review pass: base merged and gated, reviewer brief, fixer brief, gate on the fix |
 | `qa <spec>` | the QA subagent's prompt for `/qa-pr` |
-| `ask <spec> <question>` | posts the question on the spec and stops the run |
+| `ask <spec> <question>` | posts the question on the spec, sets the status `waiting` on it, and stops the run |
 | `finish <spec> done\|halted [--why]` | spec PR body, status comment, worktree removed; or a halt |
 | `next <spec>` | the command that carries the run on |
 
 Where it keeps things, under `$(git rev-parse --git-common-dir)/drive-spec/`:
 
-- `status/spec-<n>.json`: the run's step, state, summary and next command, which dispatch and the Rex views read.
-- `spec-<n>/`: briefs, agent logs, `landed.json` (each slice's commits, deviations, unverified), `review.json`.
-- `<name>/verdicts/`: one gate verdict per commit, never rerun, and the count of reds in a row.
+- `status/spec-<n>.json`: the run's step, state, summary and next command, which dispatch and the Rex views read. Also `question` with `question_blocking: true` while `ask` waits; `slice`, the slice in progress (its start, agent, resumes; `halted` once it halts); and `agents`, its agent keyed by slice number (`role`, `pid`, `log`, `started_at`), gone once it lands or halts.
+- `spec-<n>/`: briefs, agent logs, `landed.json` (each slice's commits, deviations, unverified), `review.json` (done for `done_head`), `plan.json` (the last plan read), and `lock`, held by the one `build`, `review` or `verify` running on the spec.
+- `<name>/verdicts/`: one gate verdict per commit, never rerun, and the count of reds in a row, reset when a halted run is resumed.
 
 ## Tests
 

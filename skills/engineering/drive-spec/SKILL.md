@@ -19,7 +19,7 @@ Build a spec issue's slices, one at a time, on one spec branch `agent/local-spec
 | 3 | halted for the operator: relay its line and stop |
 | 4 | the gate is red |
 
-`build` and `verify` can run for an hour: run them through the Bash tool's `run_in_background`, with no `timeout`, then end the turn; the harness wakes you with the exit code.
+`build`, `review` and `verify` can run for an hour: run them through the Bash tool's `run_in_background`, with no `timeout`, then end the turn; the harness wakes you with the exit code. One of them runs on a spec at a time: a second refuses (exit 2) while the first runs.
 
 Hand work to subagents through context pointers: the brief file the script wrote, issue numbers, the worktree path. A `next:` line names the subagent's model: pass it as the Agent tool's `model`. Start each subagent fresh.
 
@@ -27,14 +27,14 @@ Hand work to subagents through context pointers: the brief file the script wrote
 
 1. **Resume or plan.** Run `drive-spec next <spec>` and run what it prints when it names a step below. Otherwise `drive-spec plan <spec>`: exit 2 refuses the spec, so report its reason and stop.
 
-2. **Build.** `drive-spec build <spec> [--base <branch>]`, in the background. It opens the spec worktree, then takes each ready slice in order: it launches an implementer agent on [`IMPLEMENTER.md`](IMPLEMENTER.md) in the spec worktree, checks its report and its commits, runs the verify gate, and sends a red back to the same agent until `maxReds` reds in a row. On green it pushes, opens the draft spec PR on the first slice, and closes the slice with a comment naming its commits. A change that deletes a test or edits a gate file must name it as a deviation. Done when it exits 0 with `next: drive-spec review`.
+2. **Build.** `drive-spec build <spec> [--base <branch>]`, in the background. It opens the spec worktree, then takes each ready slice in order: it launches an implementer agent on [`IMPLEMENTER.md`](IMPLEMENTER.md) in the spec worktree, checks its report and its commits, runs the verify gate, and sends a red back to the same agent until `maxReds` reds in a row; a red answered with no new commit halts at once. On green it pushes, opens the draft spec PR on the first slice, and closes the slice with a comment naming its commits. A change that deletes a test or edits a gate file must name it as a deviation. A halted slice resumes with a fresh agent that keeps the slice's start, so every commit since is judged and listed; resuming a halted run starts its count of reds afresh. Done when it exits 0 with `next: drive-spec review`.
 
-3. **Review.** Run `drive-spec review <spec>` and do what it prints until it prints `review done`. It merges base into the spec branch, then prints, in turn:
+3. **Review.** Run `drive-spec review <spec>` and do what it prints until it prints `review done`. It merges base into the spec branch and runs the gate on the merged head (red halts the run), then prints, in turn:
    - a reviewer brief, from [`../review-fix-pr/REVIEWER.md`](../review-fix-pr/REVIEWER.md): hand it to a reviewer subagent, which writes the findings file;
-   - a fixer brief, [`FIXER.md`](FIXER.md), when there are bug or rule findings: hand it to a fixer subagent; when it declines every finding, run `drive-spec review <spec> --none-fixed`;
+   - a fixer brief, [`FIXER.md`](FIXER.md), when there are bug or rule findings: hand it to a fixer subagent, which marks each finding it declines in the findings file; those go to the operator with the judgement findings. When it declines every finding, `drive-spec review <spec> --none-fixed` does the same without the marks;
    - the gate on the fix: a red goes back to the same fixer with its failing tail (SendMessage), then `review` again.
 
-   One pass only: judgement findings go to the spec PR for the operator, never to a fixer.
+   One pass only: judgement findings go to the spec PR for the operator, never to a fixer. A review is done for the head it ended on: a commit after it, such as a slice added later, makes `review` run again.
 
 4. **QA.** `drive-spec qa <spec>` prints the QA subagent's prompt for `/qa-pr` on the spec PR; with `"qa": false` it points straight at step 5. A failed scenario halts the run: `drive-spec finish <spec> halted --why '<the failed scenarios>'`.
 
@@ -42,7 +42,7 @@ Hand work to subagents through context pointers: the brief file the script wrote
 
 ## Questions
 
-A decision only the operator can make: `drive-spec ask <spec> '<question>'`. It posts the question on the spec issue and stops the run. The operator answers with a comment that opens `Operator decision.`; every brief points at the spec's comments, so the answer reaches the next agent. Resume with `/drive-spec <spec>`.
+A decision only the operator can make: `drive-spec ask <spec> '<question>'`. It posts the question on the spec issue, sets the status `waiting` on it, and stops the run. The operator answers with a comment that opens `Operator decision.`; every brief points at the spec's comments, so the answer reaches the next agent. Resume with `/drive-spec <spec>`. An answer that arrives as a prompt instead (`dispatch answer`): post it on the spec as a comment that opens `Operator decision.`, then resume.
 
 ## Config
 

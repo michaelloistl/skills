@@ -15,7 +15,7 @@ Python 3, standard library only. Run it from inside the repo, or pass `--repo PA
 - `dispatch admit`: the pressure readings and the verdict a launch would get.
 - `dispatch unqueue <spec>`: drops a queued spec.
 - `dispatch recover [--do <spec>=resume|restart|leave …]`: without `--do`, proposes an action for each spec whose status says `running` but whose session is not working, plus `leave` for waiting, halted and paused specs. With `--do`, acts: `resume` sends `/drive-spec <n>` to the spec's own session (in its restored pane, or reopened with `claude --resume` in a new tab); `restart` sends it to a fresh session (`/clear` in its pane, then `/drive-spec <n>` once its Claude is idle again, within 30 seconds (`DISPATCH_SETTLE_SECONDS`), else the restart fails; or a new tab). drive-spec resumes from the tracker and branches either way.
-- `dispatch merges`: fetches each repo's base branch once and handles every first-parent commit since the last fetch. Each unfinished spec whose branch shares files with the commit, or has no branch on origin yet, gets a base note appended to its inbox, naming the PR, its files, and the files it shares with the spec branch; the spec reads it at its next boundary (drive-spec's STATUS.md, Inbox). A done spec whose draft PR overlaps prints `OVERLAP`. A spec whose own PR landed is archived.
+- `dispatch merges`: fetches each repo's base branch once and handles every first-parent commit since the last fetch. Each unfinished spec whose branch shares files with the commit, or has no branch on origin yet, gets a base note appended to its inbox, naming the PR, its files, and the files it shares with the spec branch; drive-spec does not read the inbox: the notes stay for the operator, and drive-spec merges base into the spec branch at its review step. A done spec whose draft PR overlaps prints `OVERLAP`. A spec whose own PR landed is archived.
 
 A spec is joined across three sources: its status file, its pane (by the pane id in the file, or a pane labelled or titled `spec-<n>` or `drive-spec-<n>`), and its Claude session (`claude agents --json`, which still reads `busy` while background subagents run and the pane reads `idle`).
 
@@ -47,7 +47,7 @@ A launch queues when any of these holds; each limit has an env override.
 
 ## State
 
-- Read: `$GIT_COMMON_DIR/drive-spec/status/spec-<n>.json`, written by `drive-spec`. Written there: `spec-<n>.inbox.md`, the unread notes, and `archive/` for specs whose PR landed. Contract: [`../drive-spec/STATUS.md`](../drive-spec/STATUS.md).
+- Read: `$GIT_COMMON_DIR/drive-spec/status/spec-<n>.json`, written by `drive-spec`. Written there: `spec-<n>.inbox.md`, the unread notes, and `archive/` for specs whose PR landed. Contract: [`../drive-spec/README.md`](../drive-spec/README.md).
 - Written: `${XDG_STATE_HOME:-~/.local/state}/dispatch/`. `acked.json` holds the acked specs; `queue.json` the queued ones; `reported.json` what `watch` last reported, so a restart reports only what changed; `bases.json` the last base SHA seen per repo. `watch.pid` holds the running watch's pid.
 
 ## After a reboot

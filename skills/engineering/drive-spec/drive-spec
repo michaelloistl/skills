@@ -2,6 +2,7 @@
 """drive-spec: the deterministic half of a drive-spec run. See SKILL.md."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -297,6 +298,9 @@ class Run:
     def status(self, **fields):
         """Merge `fields` into the status file, the run's state for `next` and for dispatch; None drops a key."""
         st = self.current()
+        if fields.get("state") not in (None, "waiting"):
+            st.pop("question", None)
+            st.pop("question_blocking", None)
         for k, v in fields.items():
             if v is None:
                 st.pop(k, None)
@@ -365,11 +369,22 @@ def make_plan(run):
     spec_issue, issues, heads, native, states = fetch(run)
     plan = build_plan(spec_issue, issues, heads, native, states, run.repo)
     run.title = plan["title"] or f"Spec #{run.spec}"
+    run.write_notes_json("plan.json", {"at": time.time(), "plan": plan})
     return plan
 
 
-def cmd_plan(spec, as_json):
-    plan = make_plan(Run(spec))
+def shared_plan(run, max_age):
+    """The plan the last read wrote, when younger than `max_age` seconds; else a fresh read."""
+    cached = run.notes_json("plan.json", {})
+    if isinstance(cached, dict) and isinstance(cached.get("plan"), dict) \
+            and time.time() - float(cached.get("at") or 0) < max_age:
+        return cached["plan"]
+    return make_plan(run)
+
+
+def cmd_plan(spec, as_json, max_age=None):
+    run = Run(spec)
+    plan = make_plan(run) if max_age is None else shared_plan(run, max_age)
     print(json.dumps(plan, indent=2) if as_json else render(plan))
     return REFUSE if plan["refuse"] else 0
 
@@ -444,6 +459,37 @@ def reds_in_a_row(common, name):
         return 0
 
 
+HELD = []
+
+
+def hold(common, name):
+    """The lock on `name` for this process's life, so one build, review or verify runs on it at a time."""
+    path = Path(common) / "drive-spec" / name / "lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.seek(0)
+        pid = f.read().strip()
+        f.close()
+        raise Failed(f"another drive-spec build, review or verify runs on {name}{f' (pid {pid})' if pid else ''}: "
+                     "wait for it to exit, then run this again", REFUSE)
+    f.seek(0)
+    f.truncate()
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    HELD.append(f)
+
+
+def settle(run):
+    """A halted run that its operator resumes starts its count of reds in a row afresh."""
+    if run.current().get("state") == "halted":
+        d = verdicts_dir(run.common, f"spec-{run.spec}")
+        if (d / "reds").exists():
+            (d / "reds").write_text("0\n")
+
+
 def stop_group(proc):
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -516,12 +562,15 @@ def cmd_verify(name, wt, gate):
     on any worktree, as /review-fix-pr does."""
     if name.isdigit():
         run = Run(int(name))
+        hold(run.common, f"spec-{name}")
+        settle(run)
         green, _ = verify(run.common, f"spec-{name}", Path(wt) if wt else run.wt, gate or run.gate(),
                           run.max_reds(), run.minutes())
     else:
         if not (wt and gate):
             raise Failed("verify <name> needs a worktree and --gate", REFUSE)
         common = Path(sh(["git", "-C", wt, "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip())
+        hold(common, name)
         green, _ = verify(common, name, Path(wt), gate, MAX_REDS, VERIFY_TIMEOUT_MINUTES)
     return 0 if green else RED
 
@@ -788,14 +837,23 @@ def parse_report(log):
 # build
 
 def halt(run, why, m=None):
-    """Stop the run for the operator: the slice labelled blocked, a status comment on the spec, the status file."""
+    """Stop the run for the operator: the slice labelled blocked, a status comment on the spec, the status file. The
+    slice keeps its start, so a resumed build judges every commit since."""
     if m:
         add_label(run, m, BLOCKED)
     first = f"drive-spec halted on #{m}: {why}" if m else f"drive-spec halted: {why}"
     comment(run, run.spec, f"{first}\n\nResume with `/drive-spec {run.spec}` once it is settled.")
-    run.status(state="halted", summary=first, next=f"/drive-spec {run.spec}", slice=None)
+    rec = run.current().get("slice") or {}
+    kept = {"slice": dict(rec, halted=True)} if m and rec.get("number") == m else {}
+    run.status(state="halted", summary=first, next=f"/drive-spec {run.spec}", agents=None, **kept)
     print(first, flush=True)
     return HALTED
+
+
+def track(run, rec):
+    """The slice's record, and the `agents` map the Rex views read: its agent, keyed by the slice number."""
+    run.status(slice=rec, agents={str(rec["number"]): {"role": "implementer", "pid": rec["pid"], "log": rec["log"],
+                                                       "started_at": rec.get("started_at")}})
 
 
 def drive_slice(run, s, branch):
@@ -804,15 +862,16 @@ def drive_slice(run, s, branch):
     brief = run.notes / f"brief-{m}.md"
     rec = dict(run.current().get("slice") or {})
     proc = None
-    if rec.get("number") != m:
-        start = git(run.wt, "rev-parse", "HEAD")
+    if rec.get("number") != m or rec.get("halted"):
+        start = rec["start"] if rec.get("number") == m else git(run.wt, "rev-parse", "HEAD")
         write_brief(run, brief.name, fill(HERE / "IMPLEMENTER.md", {
             "path": run.wt, "repo": run.repo, "m": m, "spec": run.spec, "start": start[:12]}))
         add_label(run, m, IN_PROGRESS)
         proc, log = launch(run, m, f"Read {brief} and follow it.")
-        rec = {"number": m, "start": start, "pid": proc.pid, "log": str(log), "resumed": [], "limit_waits": 0}
-        run.status(step="build", state="running", summary=f"building #{m}", next=f"drive-spec build {run.spec}",
-                   slice=rec)
+        rec = {"number": m, "start": start, "pid": proc.pid, "log": str(log), "resumed": [], "limit_waits": 0,
+               "started_at": now()}
+        run.status(step="build", state="running", summary=f"building #{m}", next=f"drive-spec build {run.spec}")
+        track(run, rec)
         print(f"started #{m}: {s['title']}; log {log}", flush=True)
     else:
         print(f"adopted #{m}: its agent {'still runs' if alive(rec['pid']) else 'has ended'}", flush=True)
@@ -826,7 +885,7 @@ def drive_slice(run, s, branch):
         proc, _ = launch(run, m, PROMPTS[kind].format(why=why, brief=brief), session)
         rec["resumed"].append(kind)
         rec["pid"] = proc.pid
-        run.status(slice=rec)
+        track(run, rec)
         print(f"resumed #{m} ({kind}): {why[:200]}", flush=True)
         return True
 
@@ -842,7 +901,7 @@ def drive_slice(run, s, branch):
                 return halt(run, f"its agent hit a usage limit that resets in more than {LIMIT_HOURS} hours: "
                                  f"{limit['why']}", m)
             rec["limit_waits"] += 1
-            run.status(slice=rec)
+            track(run, rec)
             print(f"limited #{m}: waiting until {limit['until'].astimezone().isoformat(timespec='minutes')}",
                   flush=True)
             time.sleep(max(0.0, (limit["until"] - datetime.now(timezone.utc)).total_seconds()))
@@ -882,6 +941,9 @@ def drive_slice(run, s, branch):
         except Failed as e:
             return halt(run, str(e), m)
         if not green:
+            if rec.get("red") == head:
+                return halt(run, f"its agent answered a red with no new commit: {line}", m)
+            rec["red"] = head
             if reds_in_a_row(run.common, f"spec-{run.spec}") >= run.max_reds() or not resume("red", line):
                 return halt(run, f"the gate stays red: {line}", m)
             continue
@@ -906,13 +968,16 @@ def land(run, s, rec, rep, branch, head):
     comment(run, m, "\n".join(lines))
     gh("-X", "PATCH", f"repos/{run.repo}/issues/{m}", "-f", "state=closed", "-f", "state_reason=completed", "--silent")
     remove_label(run, m, IN_PROGRESS)
-    run.status(slice=None, pr_url=pr["url"])
+    remove_label(run, m, BLOCKED)
+    run.status(slice=None, agents=None, pr_url=pr["url"])
     print(f"landed #{m}: {len(commits)} commit(s), green at {head[:12]}", flush=True)
     return 0
 
 
 def cmd_build(spec, base):
     run = Run(spec)
+    hold(run.common, f"spec-{spec}")
+    settle(run)
     plan = make_plan(run)
     if plan["refuse"]:
         print(render(plan))
@@ -973,23 +1038,36 @@ def findings_of(path):
 
 
 def cmd_review(spec, none_fixed=False):
-    """One review pass: the reviewer brief, then the fixer brief for its bug and rule findings, then the gate on
-    the fix. Judgement findings go to the spec PR for the operator."""
+    """One review pass: base merged in and the gate on it, the reviewer brief, then the fixer brief for its bug and
+    rule findings, then the gate on the fix. Judgement findings go to the spec PR for the operator."""
     run = Run(spec)
+    hold(run.common, f"spec-{spec}")
+    settle(run)
     plan = make_plan(run)
     open_ = [f"#{s['number']}" for s in plan.get("slices", []) if s["state"] != "closed"]
     if plan["refuse"] or open_:
         raise Failed(plan["refuse"] or f"slices still open: {', '.join(open_)}; run `drive-spec build {spec}`", REFUSE)
     state = run.notes_json("review.json", {})
     nxt = f"drive-spec review {spec}"
-    if state.get("done"):
+    if state.get("done") and state.get("done_head") == git(run.wt, "rev-parse", "HEAD"):
         print(f"review done\nnext: drive-spec qa {spec}")
         return 0
+    if state.get("done"):
+        print(f"HEAD moved past the reviewed {state.get('done_head', '')[:12]}: reviewing again", flush=True)
+        state = {}
     if not state.get("head"):
         if not state.get("synced"):
             sync_base(run, run.base())
             run.write_notes_json("review.json", {"synced": True})
         head = git(run.wt, "rev-parse", "HEAD")
+        try:
+            green, line = verify(run.common, f"spec-{spec}", run.wt, run.gate(), run.max_reds(), run.minutes())
+        except Failed as e:
+            if "reds in a row" in str(e):
+                return halt(run, f"the spec branch stays red: {e}")
+            raise
+        if not green:
+            return halt(run, f"the spec branch is red after merging origin/{run.base()}: {line}")
         out = run.notes / "review" / f"findings-{head[:12]}.json"
         if not out.exists():
             slices = ", ".join(f"#{s['number']}" for s in plan["slices"])
@@ -1004,8 +1082,10 @@ def cmd_review(spec, none_fixed=False):
         state = {"synced": True, "head": head, "findings": str(out)}
         run.write_notes_json("review.json", state)
     findings = findings_of(state["findings"])
-    to_fix = [x for x in findings if x["kind"] != "judgement"]
+    to_fix = [x for x in findings if x["kind"] != "judgement" and not x.get("declined")]
     judgement = [x for x in findings if x["kind"] == "judgement"]
+    judgement += [dict(x, finding=f"Declined by the fixer: {x['finding']} ({x['declined']})")
+                  for x in findings if x["kind"] != "judgement" and x.get("declined")]
     head = git(run.wt, "rev-parse", "HEAD")
     if none_fixed:
         judgement += [dict(x, finding=f"Declined by the fixer: {x['finding']}") for x in to_fix]
@@ -1027,7 +1107,7 @@ def cmd_review(spec, none_fixed=False):
             print(f"next: send the fixer this red with its failing tail, then `{nxt}`")
             return RED
         git(run.wt, "push", "--quiet", "origin", "HEAD")
-    state.update(done=True, judgement=judgement)
+    state.update(done=True, done_head=git(run.wt, "rev-parse", "HEAD"), judgement=judgement)
     run.write_notes_json("review.json", state)
     run.status(step="qa-pr", state="running", next=f"drive-spec qa {spec}",
                summary=f"review done: {len(to_fix)} fixed, {len(judgement)} judgement call(s) left")
@@ -1072,8 +1152,8 @@ def cmd_ask(spec, question):
     run = Run(spec)
     comment(run, spec, f"drive-spec asks: {question}\n\nAnswer with a comment that opens `Operator decision.`, then "
                        f"resume with `/drive-spec {spec}`.")
-    run.status(state="halted", question=question, summary=f"waiting on an answer: {question}",
-               next=f"/drive-spec {spec}")
+    run.status(state="waiting", question=question, question_blocking=True,
+               summary=f"waiting on an answer: {question}", next=f"/drive-spec {spec}")
     print(f"asked on #{spec}; the run stops until the operator answers")
     return HALTED
 
@@ -1106,8 +1186,8 @@ def cmd_finish(spec, outcome, why):
     if plan["refuse"] or open_:
         raise Failed(plan["refuse"] or f"not done: {', '.join(open_)} still open", REFUSE)
     review = run.notes_json("review.json", {})
-    if not review.get("done"):
-        raise Failed(f"not done: the review has not finished; `drive-spec review {spec}`", REFUSE)
+    if not review.get("done") or review.get("done_head") != git(run.wt, "rev-parse", "HEAD"):
+        raise Failed(f"not done: the review has not finished on HEAD; `drive-spec review {spec}`", REFUSE)
     branch = plan["spec_branch"]
     pr = spec_pr_of(run, branch) if branch else None
     if not pr:
@@ -1144,6 +1224,8 @@ def main():
     c = sub.add_parser("plan", help="a spec's slices in build order; exit 2 to refuse the spec")
     c.add_argument("spec", type=int)
     c.add_argument("--json", action="store_true")
+    c.add_argument("--max-age", type=float, metavar="SECONDS",
+                   help="reuse the plan the last read wrote when younger than this, as the Rex views do")
     c = sub.add_parser("build", help="build every slice, one at a time, on the spec branch; exit 3 when it halts")
     c.add_argument("spec", type=int)
     c.add_argument("--base")
@@ -1168,7 +1250,7 @@ def main():
     a = p.parse_args()
     try:
         if a.cmd == "plan":
-            return cmd_plan(a.spec, a.json)
+            return cmd_plan(a.spec, a.json, a.max_age)
         if a.cmd == "build":
             return cmd_build(a.spec, a.base)
         if a.cmd == "verify":
