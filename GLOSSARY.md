@@ -45,13 +45,17 @@ An issue describing a feature, broken into tracer-bullet issues that drive-spec 
 _Avoid_: epic, parent issue
 
 **Slice**:
-One tracer-bullet issue of a spec, built in its own worktree and merged into the spec branch.
+One tracer-bullet issue of a spec, built by one agent in the spec worktree and committed on the spec branch, one slice at a time.
 _Avoid_: ticket, subtask, child issue
 
+**Spec worktree**:
+The one worktree a run builds every slice in, on the spec branch `agent/local-spec-<n>-<slug>`; the checkout the run starts from is never touched.
+_Avoid_: slice worktree
+
 **Run**:
-One spec driven by drive-spec from resolve to QA, across however many Claude sessions it takes; its status file is its whole picture.
+One spec driven by drive-spec from plan to finish, across however many Claude sessions it takes; the tracker, the spec branch and its status file hold its state, so any session resumes it.
 _Avoid_: drive-spec session, job
 
 **Agent**:
-A detached Claude process a run launches for one slice: an implementer, or a merger on an integrate conflict.
+A detached Claude process a run launches in the spec worktree to implement one slice; a red gate or a bad report resumes the same agent.
 _Avoid_: worker, subagent (a subagent lives inside the run's own session)
