@@ -1,7 +1,7 @@
 import type { CommandRunInput, UiPane } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { boardSlices, githubUrl, lastAction, pickRun, shown, usageOf } from './register'
+import { boardSlices, githubUrl, lastAction, loggedUsage, mergeUsage, pickRun, shown, usageOf } from './register'
 
 const CMD = (args: string): CommandRunInput => ({
   command: 'drive-spec-view',
@@ -321,6 +321,20 @@ test('the plan limits: share used, reset time, zero once reset, and how old once
   expect(stale).toEqual({ limits: [{ name: 'session', pct: 0, resets: expect.any(String) }], staleAgo: 3600 })
   expect(usageOf({}, now)).toBeUndefined()
   expect(usageOf(null, now)).toBeUndefined()
+})
+
+test('agent logs carry the latest limits, merged by the later window then the higher share', () => {
+  const event = (five: number, at: string) => JSON.stringify({ type: 'rate_limit_event', written_at: at, rate_limit_info: {
+    unifiedWindows: { five_hour: { utilization: five, resetsAt: 100 }, seven_day: { utilization: 0.23, resetsAt: 900 } } } })
+  const log = loggedUsage([event(0.58, '2026-12-14T18:17:10Z'), 'not json', event(0.61, '2026-12-14T18:29:50Z')])
+  expect(log?.rate_limits.five_hour).toEqual({ used_percentage: 61, resets_at: 100 })
+  expect(log?.at).toBe(Date.parse('2026-12-14T18:29:50Z') / 1000)
+  expect(loggedUsage(['{}'])).toBeUndefined()
+  const statusLine = { at: 50, rate_limits: { five_hour: { used_percentage: 46, resets_at: 100 }, seven_day: { used_percentage: 21, resets_at: 900 } } }
+  const fresh = { at: 30, rate_limits: { seven_day: { used_percentage: 1, resets_at: 1500 } } }
+  expect(mergeUsage(statusLine, undefined, log, fresh)).toEqual({ at: log?.at, rate_limits: {
+    five_hour: { used_percentage: 61, resets_at: 100 }, seven_day: { used_percentage: 1, resets_at: 1500 } } })
+  expect(mergeUsage(null, {})).toBeUndefined()
 })
 
 test('ages keep the precision the pane shows, so an idle tick writes no new model', () => {

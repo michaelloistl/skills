@@ -304,15 +304,112 @@ export function usageOf(raw: unknown, now: number): Usage | undefined {
   return now - at > STALE_USAGE_S ? { limits: out, staleAgo: shown(now - at) } : { limits: out }
 }
 
-/** This session's account's limits: its config folder is `$CLAUDE_CONFIG_DIR`, else `~/.claude`. */
-async function readUsage($: EngineInterface, now: number): Promise<Usage | undefined> {
+const USAGE_LOGS = 4 // the most recently written agent logs whose limits count
+const USAGE_LOG_S = 5 * 3600 // older logs than this hold no reading of the current session
+type Reading = { rate_limits: Record<string, { used_percentage: number; resets_at: number }>; at?: number }
+
+/** The latest plan limits an agent's stream-json log carries, from its `rate_limit_event`s, in rate-limits.json's
+ * shape. Headless agents draw no status line, so only their logs see their use. */
+export function loggedUsage(lines: string[]): Reading | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i] ?? ''
+    if (!line.includes('"rate_limit_event"')) continue
+    let e: Json
+    try {
+      e = JSON.parse(line)
+    } catch {
+      continue
+    }
+    const info = (e?.rate_limit_info ?? {}) as Json
+    const windows = (info.unifiedWindows && typeof info.unifiedWindows === 'object' ? info.unifiedWindows : {}) as Record<string, Json>
+    const limits: Reading['rate_limits'] = {}
+    for (const key of ['five_hour', 'seven_day']) {
+      const w = windows[key]
+      if (w && typeof w.utilization === 'number') {
+        limits[key] = { used_percentage: w.utilization * 100, resets_at: Number(w.resetsAt) || 0 }
+      }
+    }
+    if (Object.keys(limits).length) {
+      const at = parseTime(e.written_at)
+      return at !== undefined ? { rate_limits: limits, at } : { rate_limits: limits }
+    }
+  }
+  return undefined
+}
+
+/** One reading from several: per window, the one of the latest window (the later reset), and within a window the
+ * highest share, as use only grows until the window resets, so a lower share is an older reading. */
+export function mergeUsage(...readings: unknown[]): Reading | undefined {
+  const out: Reading['rate_limits'] = {}
+  let at: number | undefined
+  const rank = (x: { used_percentage?: unknown; resets_at?: unknown }) =>
+    [Number(x.resets_at) || 0, Number(x.used_percentage) || 0] as const
+  for (const r of readings) {
+    if (!r || typeof r !== 'object') continue
+    const j = r as Json
+    for (const [key, lim] of Object.entries((j.rate_limits && typeof j.rate_limits === 'object' ? j.rate_limits : {}) as Record<string, Json>)) {
+      if (!lim || typeof lim !== 'object') continue
+      const cur = out[key]
+      const [a, b] = rank(lim)
+      if (!cur || a > rank(cur)[0] || (a === rank(cur)[0] && b > rank(cur)[1])) {
+        out[key] = { used_percentage: b, resets_at: a }
+      }
+    }
+    if (typeof j.at === 'number' && (at === undefined || j.at > at)) at = j.at
+  }
+  if (!Object.keys(out).length) return undefined
+  return at !== undefined ? { rate_limits: out, at } : { rate_limits: out }
+}
+
+const logUsage = new Map<string, { key: string; reading?: Reading }>()
+
+/** The limits in the repo's most recently written agent logs, each read again only once it changes. */
+async function logUsages($: EngineInterface, common: string, now: number): Promise<(Reading | undefined)[]> {
+  const logs: { path: string; mtimeMs: number; size: number }[] = []
+  try {
+    for (const d of await $.fs.list(`${common}/drive-spec`)) {
+      if (!/^spec-\d+$/.test(d.name) || d.kind !== 'dir') continue
+      try {
+        for (const f of await $.fs.list(`${common}/drive-spec/${d.name}/logs`)) {
+          if (f.name.endsWith('.log') && now - f.mtimeMs / 1000 < USAGE_LOG_S) {
+            logs.push({ path: `${common}/drive-spec/${d.name}/logs/${f.name}`, mtimeMs: f.mtimeMs, size: f.size })
+          }
+        }
+      } catch {
+        // A run with no agent yet has no logs folder.
+      }
+    }
+  } catch {
+    return []
+  }
+  const out: (Reading | undefined)[] = []
+  for (const log of logs.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, USAGE_LOGS)) {
+    const key = `${log.mtimeMs}:${log.size}`
+    if (logUsage.get(log.path)?.key !== key) {
+      try {
+        logUsage.set(log.path, { key, reading: loggedUsage((await tailLines($, log.path)).lines) })
+      } catch {
+        continue
+      }
+    }
+    out.push(logUsage.get(log.path)?.reading)
+  }
+  return out
+}
+
+/** This session's account's limits: its config folder's `rate-limits.json` (`$CLAUDE_CONFIG_DIR`, else `~/.claude`),
+ * merged with the latest readings in the repo's agent logs. */
+async function readUsage($: EngineInterface, common: string, now: number): Promise<Usage | undefined> {
   const config = (await $.env.get('CLAUDE_CONFIG_DIR')) || `${(await $.env.get('HOME')) ?? ''}/.claude`
   const text = await readText($, `${config}/rate-limits.json`)
+  let file: unknown
   try {
-    return text ? usageOf(JSON.parse(text), now) : undefined
+    file = text ? JSON.parse(text) : undefined
   } catch {
-    return undefined
+    file = undefined
   }
+  const merged = mergeUsage(file, ...(await logUsages($, common, now)))
+  return merged ? usageOf(merged, now) : undefined
 }
 
 export function shown(seconds: number): number {
@@ -345,7 +442,7 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
     }
     const nowMs = await $.clock.now()
     const now = nowMs / 1000
-    const [runs, usage] = await Promise.all([statusFiles($, common), readUsage($, now)])
+    const [runs, usage] = await Promise.all([statusFiles($, common), readUsage($, common, now)])
     const limits = usage ? { usage } : {}
     const { spec, why } = pickRun(runs, await read($, pinned), await $.session.id())
     const status = spec !== undefined ? runs.get(spec) : undefined
