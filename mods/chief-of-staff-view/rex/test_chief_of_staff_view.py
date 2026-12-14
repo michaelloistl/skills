@@ -276,6 +276,24 @@ class SaveRateLimitsTest(unittest.TestCase):
             self.assertEqual(json.load(f)['rate_limits'], limits)
         self.assertEqual(os.listdir(other), ['rate-limits.json'])
 
+    def test_a_stale_redraw_keeps_the_higher_share_of_the_same_window(self):
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, '.claude'))
+        path = os.path.join(home, '.claude', 'rate-limits.json')
+        read = lambda: json.load(open(path))['rate_limits']
+        self.save({'rate_limits': {'five_hour': {'used_percentage': 48, 'resets_at': 100},
+                                   'seven_day': {'used_percentage': 22, 'resets_at': 900}}}, home)
+        self.save({'rate_limits': {'five_hour': {'used_percentage': 46, 'resets_at': 100},
+                                   'seven_day': {'used_percentage': 23, 'resets_at': 900}}}, home)
+        self.assertEqual(read(), {'five_hour': {'used_percentage': 48, 'resets_at': 100},
+                                  'seven_day': {'used_percentage': 23, 'resets_at': 900}})
+        self.save({'rate_limits': {'five_hour': {'used_percentage': 2, 'resets_at': 200}}}, home)  # a new window
+        self.assertEqual(read(), {'five_hour': {'used_percentage': 2, 'resets_at': 200}})
+        with open(path, 'w') as f:
+            f.write('not json')
+        self.save({'rate_limits': {'five_hour': {'used_percentage': 5, 'resets_at': 200}}}, home)
+        self.assertEqual(read()['five_hour']['used_percentage'], 5)
+
 
 class TurnsTest(unittest.TestCase):
     def write(self, path, *records):

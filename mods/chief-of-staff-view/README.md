@@ -33,7 +33,7 @@ The limits come from `<config>/rate-limits.json`, which `statusline/save-rate-li
 printf '%s' "$input" | bash "$HOME/Development/skills/mods/chief-of-staff-view/statusline/save-rate-limits.sh"
 ```
 
-It writes into the session's own config folder, found from its transcript path, so a status line shared between `CLAUDE_CONFIG_DIR`s keeps each account's limits apart; the view shows the limits of the followed session's account. The numbers are as fresh as the last status line drawn in any of that folder's sessions; older than 15 minutes, the line says how old.
+It writes into the session's own config folder, found from its transcript path, so a status line shared between `CLAUDE_CONFIG_DIR`s keeps each account's limits apart; the view shows the limits of the followed session's account. The numbers are as fresh as the last status line drawn in any of that folder's sessions; older than 15 minutes, the line says how old. A session redraws with the limits it last saw, however old, so within one window (the same reset) the file keeps the higher share. Headless `claude -p` runs draw no status line, so their use shows only once an interactive session's next reply.
 
 In pi, the extension `pi/chief-of-staff-view.ts` does both jobs: when a session starts it writes `~/.pi/agent/pids/<pid>.json` (`sessionId`, `sessionFile`, `cwd`), removed when it ends, and after each provider response carrying Anthropic's `anthropic-ratelimit-unified-5h`/`-7d` headers (the `claude-bridge` and `anthropic` providers) it writes `~/.pi/agent/rate-limits.json` in the status line's shape. Other providers leave the file as it was, so the line says how old it is. Load it from `~/.pi/agent/settings.json`, then restart pi or run `/reload`:
 

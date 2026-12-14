@@ -11,5 +11,13 @@ case $transcript in
   *) dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude} ;;
 esac
 out="$dir/rate-limits.json"
-printf '%s' "$input" | jq -ce 'select(.rate_limits) | {rate_limits, at: now}' > "$out.tmp" 2>/dev/null \
+# A session's status line redraws with the limits it last saw, however old: within one window (the same reset) use
+# only grows, so a lower share than the file's is an older reading, and the file keeps its own.
+old=$(jq -c . "$out" 2>/dev/null) || old=null
+printf '%s' "$input" | jq -ce --argjson old "${old:-null}" 'select(.rate_limits) | {
+  rate_limits: (.rate_limits | with_entries(
+    ($old.rate_limits[.key]? // null) as $o
+    | if ($o | type) == "object" and $o.resets_at == .value.resets_at
+         and ($o.used_percentage // 0) > (.value.used_percentage // 0) then .value = $o else . end)),
+  at: now}' > "$out.tmp" 2>/dev/null \
   && mv "$out.tmp" "$out" || rm -f "$out.tmp"

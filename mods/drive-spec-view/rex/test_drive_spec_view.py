@@ -109,6 +109,15 @@ class PickTest(unittest.TestCase):
         del runs[9]
         self.assertEqual(v.pick_run(runs, 'block:a', []), (4, 'pane'))
 
+    def test_a_new_active_run_in_the_followed_pane_takes_over_from_a_hand_pick(self):
+        runs = {3041: {'state': 'done'}}
+        self.assertFalse(v.new_pane_run(set(), runs, 'block:a', []))  # picked while the pane drove nothing
+        runs[4916] = {'pane': 'block:a', 'state': 'running'}
+        self.assertTrue(v.new_pane_run(set(), runs, 'block:a', []))
+        self.assertFalse(v.new_pane_run({4916}, runs, 'block:a', []))  # picked over a run it already drove
+        runs[4916]['state'] = 'done'
+        self.assertFalse(v.new_pane_run(set(), runs, 'block:a', []))
+
     def test_dispatch_match_then_the_only_active_run(self):
         self.assertEqual(v.pick_run(self.RUNS, 'block:z', [{'spec': '7', 'pane': 'block:z'}]), (7, 'pane'))
         self.assertEqual(v.pick_run(self.RUNS, None, []), (6, 'only active run'))
@@ -400,6 +409,28 @@ class AccountTest(unittest.TestCase):
         self.assertEqual(v.read_usage(on), {'at': 1})
         self.assertIsNone(v.read_usage(main))
         self.assertIsNone(v.read_usage(None))
+
+
+class LoggedUsageTest(unittest.TestCase):
+    def event(self, five, week, at):
+        return json.dumps({'type': 'rate_limit_event', 'written_at': at, 'rate_limit_info': {'unifiedWindows': {
+            'five_hour': {'utilization': five, 'resetsAt': 100}, 'seven_day': {'utilization': week, 'resetsAt': 900}}}})
+
+    def test_the_last_rate_limit_event_in_an_agents_log(self):
+        lines = [self.event(0.58, 0.23, '2026-12-14T18:17:10Z'), tool_line('Read', {}), self.event(0.61, 0.23, '2026-12-14T18:29:50Z')]
+        u = v.logged_usage(lines)
+        self.assertEqual(u['rate_limits']['five_hour'], {'used_percentage': 61, 'resets_at': 100})
+        self.assertEqual(u['at'], v.event_time({'written_at': '2026-12-14T18:29:50Z'}).timestamp())
+        self.assertIsNone(v.logged_usage([tool_line('Read', {}), 'not json']))
+
+    def test_merging_takes_the_later_window_then_the_higher_share(self):
+        status_line = {'at': 50, 'rate_limits': {'five_hour': {'used_percentage': 46, 'resets_at': 100},
+                                                 'seven_day': {'used_percentage': 21, 'resets_at': 900}}}
+        log = {'at': 40, 'rate_limits': {'five_hour': {'used_percentage': 61, 'resets_at': 100}}}
+        fresh = {'at': 30, 'rate_limits': {'seven_day': {'used_percentage': 1, 'resets_at': 1500}}}
+        self.assertEqual(v.merge_usage(status_line, None, log, fresh), {'at': 50, 'rate_limits': {
+            'five_hour': {'used_percentage': 61, 'resets_at': 100}, 'seven_day': {'used_percentage': 1, 'resets_at': 1500}}})
+        self.assertIsNone(v.merge_usage(None, {}))
 
 
 class TimelineTest(unittest.TestCase):

@@ -306,6 +306,13 @@ def pick_run(runs, block, dispatch_rows):
     return None, None
 
 
+def new_pane_run(over, runs, block, dispatch_rows):
+    """Whether the followed pane now drives an active run it did not drive when a run was picked by hand (`over`,
+    its runs then): that run takes the view back from the pick."""
+    spec, why = pick_run(runs, block, dispatch_rows)
+    return why == 'pane' and spec not in over and (runs.get(spec) or {}).get('state') in ACTIVE
+
+
 def picker_rows(dispatch_rows, runs):
     """The runs to choose from: dispatch's rows, else the status files; acked and fileless runs left out."""
     out = []
@@ -409,6 +416,47 @@ def read_usage(config):
             return json.load(f)
     except (OSError, ValueError, TypeError):
         return None
+
+
+USAGE_LOGS = 4  # the most recently written agent logs whose limits count
+USAGE_LOG_S = 5 * 3600  # older logs than this hold no reading of the current session
+
+
+def logged_usage(lines):
+    """The latest plan limits an agent's stream-json log carries, from its `rate_limit_event`s, in
+    rate-limits.json's shape, else None. Headless agents draw no status line, so only their logs see their use."""
+    for line in reversed(lines):
+        if '"rate_limit_event"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        windows = ((e.get('rate_limit_info') or {}).get('unifiedWindows') or {}) if isinstance(e, dict) else {}
+        limits = {k: {'used_percentage': w['utilization'] * 100, 'resets_at': w.get('resetsAt')}
+                  for k, w in windows.items()
+                  if k in ('five_hour', 'seven_day') and isinstance(w, dict) and isinstance(w.get('utilization'), (int, float))}
+        if limits:
+            when = event_time(e)
+            return {'rate_limits': limits, 'at': when.timestamp() if when else None}
+    return None
+
+
+def merge_usage(*readings):
+    """One reading from several: per window, the one of the latest window (the later reset), and within a window the
+    highest share, as use only grows until the window resets, so a lower share is an older reading."""
+    out, at = {}, None
+    for u in readings:
+        if not isinstance(u, dict):
+            continue
+        for k, lim in (u.get('rate_limits') or {}).items():
+            if not isinstance(lim, dict):
+                continue
+            rank = lambda x: (x.get('resets_at') or 0, x.get('used_percentage') or 0)
+            if k not in out or rank(lim) > rank(out[k]):
+                out[k] = lim
+        at = max([x for x in (at, u.get('at')) if x], default=None)
+    return {'rate_limits': out, **({'at': at} if at else {})} if out else None
 
 
 def tail_argv(log, block):
@@ -1062,6 +1110,8 @@ class App:
         self.runs, self.dispatch_rows = {}, []
         self.chosen = None  # a spec picked by hand, overriding the follow
         self.chosen_in_strip = False  # picked among the followed pane's runs: let go once it leaves them
+        self.usage_cache = {}  # agent log: ((mtime, size), its latest limits)
+        self.chosen_over = set()  # the followed pane's runs when it was picked: a new active one lets go of it
         self.plan_for, self.plans_loading = None, set()
         self.prs, self.prs_loading = {}, set()  # spec PR url: {'pr', 'at', 'failed'}
         self.last_plan, self.last_dispatch = 0.0, 0.0
@@ -1103,6 +1153,26 @@ class App:
             self.cwd, self.common, self.lost, self.pane_pid = cwd, common, lost, pid
         if changed:
             self.last_dispatch = 0.0
+
+    def log_usages(self, now):
+        """The limits in the followed repo's most recently written agent logs, each read again only once it changes."""
+        logs = []
+        for path in glob.glob(os.path.join(self.common, 'drive-spec', 'spec-*', 'logs', '*.log')) if self.common else []:
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if now - st.st_mtime < USAGE_LOG_S:
+                logs.append((st.st_mtime, st.st_size, path))
+        out = []
+        for stamp, size, path in sorted(logs, reverse=True)[:USAGE_LOGS]:
+            if self.usage_cache.get(path, (None,))[0] != (stamp, size):
+                try:
+                    self.usage_cache[path] = ((stamp, size), logged_usage(tail_lines(path)))
+                except OSError:
+                    continue
+            out.append(self.usage_cache[path][1])
+        return out
 
     def repo_dirs(self):
         dirs = [repo_root(self.common)] if self.common else []
@@ -1199,7 +1269,8 @@ class App:
             self.runs = runs
             strip = strip_runs(runs, self.block, self.dispatch_rows)
             if self.chosen is not None and (self.chosen not in runs or
-                                            self.chosen_in_strip and self.chosen not in [r['spec'] for r in strip]):
+                                            self.chosen_in_strip and self.chosen not in [r['spec'] for r in strip] or
+                                            new_pane_run(self.chosen_over, runs, self.block, self.dispatch_rows)):
                 self.chosen, self.chosen_in_strip = None, False
             spec, why = (self.chosen, 'chosen') if self.chosen is not None else \
                 pick_run(runs, self.block, self.dispatch_rows)
@@ -1218,7 +1289,8 @@ class App:
             m['status'] = r
             m['picking'] = self.pick_open or spec is None
             m['now'] = now
-            m['usage'] = read_usage(account_config(self.pane_pid, (r or {}).get('session_id')))
+            m['usage'] = merge_usage(read_usage(account_config(self.pane_pid, (r or {}).get('session_id'))),
+                                     *self.log_usages(now))
             due = r and plan_due(self.plan_for == spec, m['plan'], self.plan_failed, self.last_plan, now)
             common = r['common'] if r else None
             urls = {x.get('pr_url') for x in [r or {}, *strip]} - {None, ''}
@@ -1327,6 +1399,7 @@ class App:
     def choose(self, spec, in_strip=False):
         with self.lock:
             self.chosen, self.chosen_in_strip, self.pick_open = spec, in_strip, False
+            self.chosen_over = set(pane_runs(self.runs, self.block, self.dispatch_rows))
             self.model['picking'] = False
         self.retick()
 
