@@ -243,8 +243,12 @@ def to_build(plan):
     return [s for s in plan.get("slices", []) if s["state"] not in ("closed", "hitl")]
 
 
+def by_hand(plan):
+    return [s for s in plan["slices"] if s["state"] == "hitl"]
+
+
 def landed_line(plan):
-    hand = [f"#{s['number']}" for s in plan["slices"] if s["state"] == "hitl"]
+    hand = [f"#{s['number']}" for s in by_hand(plan)]
     return f"all {len(plan['slices']) - len(hand)} slices landed" + (f", by hand: {', '.join(hand)}" if hand else "")
 
 
@@ -1028,6 +1032,9 @@ def cmd_build(spec, base):
             return halt(run, plan["refuse"])
         closed = {s["number"] for s in plan["slices"] if s["state"] == "closed"}
         open_ = to_build(plan)
+        if not open_ and not closed:
+            hand = ", ".join(f"#{x['number']}" for x in by_hand(plan))
+            return halt(run, f"nothing to build: {hand} left to a person")
         if not open_:
             run.status(step="review", state="running", summary=landed_line(plan), next=f"drive-spec review {spec}")
             print(f"done: {landed_line(plan)}\nnext: drive-spec review {spec}")
@@ -1207,9 +1214,11 @@ def cmd_ask(spec, question):
     return HALTED
 
 
-def pr_body(run, landed, judgement, head):
+def pr_body(run, plan, landed, judgement, head):
     lines = [f"Refs #{run.spec}", "", "## Slices", ""]
     lines += [f"- #{x['number']} {x['title']}: {len(x['commits'])} commit(s)" for x in landed]
+    if by_hand(plan):
+        lines += ["", "## By hand", "", *(f"- #{s['number']} {s['title']}" for s in by_hand(plan))]
     lines += ["", "## Verification", "", f"Gate `{run.gate()}`: green at {head[:12]}."]
     if run.config.get("qa") is not False:
         lines.append("QA: see the `qa-pr done` comment.")
@@ -1251,7 +1260,7 @@ def cmd_finish(spec, outcome, why):
         qa_passed(run, pr)
     judgement = review.get("judgement") or []
     gh("-X", "PATCH", f"repos/{run.repo}/pulls/{pr['number']}", "-f",
-       f"body={pr_body(run, run.notes_json('landed.json', []), judgement, head)}", "--silent")
+       f"body={pr_body(run, plan, run.notes_json('landed.json', []), judgement, head)}", "--silent")
     remove_label(run, spec, IN_PROGRESS)
     first = (f"drive-spec done: {landed_line(plan)}, "
              f"{len(judgement)} judgement call(s) left from review. Spec PR #{pr['number']}.")

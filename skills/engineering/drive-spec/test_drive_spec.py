@@ -578,6 +578,14 @@ class Build(Cli):
         self.assertIn("done: all 1 slices landed, by hand: #12", r.stdout)
         self.assertIn("reviewer subagent", self.ds("review", 10).stdout)
 
+    def test_a_spec_with_only_slices_for_a_person_halts(self):
+        for m in ("11", "12"):
+            self.state["issues"][m]["labels"] = ["ready-for-hitl"]
+        self.save()
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("nothing to build: #11, #12 left to a person", self.comments(10)[-1])
+
     def test_a_missing_report_is_asked_for_once(self):
         self.mode(11, "noreport")
         self.assertEqual(self.ds("build", 10).returncode, 0)
@@ -751,6 +759,16 @@ class Review(Cli):
         self.assertEqual(self.gate_runs(), runs + 1)
         self.assertEqual(self.ds("finish", 10, "done").returncode, 0)
         self.assertNotIn("Left from review", self.load()["pulls"][0]["body"])
+
+    def test_the_spec_pr_lists_the_slices_left_to_a_person(self):
+        self.load()["issues"]["13"] = dict(self.issue(13, "Pick the plan", "## Parent\n\n#10\n"), labels=["ready-for-hitl"])
+        self.save()
+        self.ds("review", 10)
+        self.findings()
+        self.ds("review", 10)
+        r = self.ds("finish", 10, "done")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("## By hand\n\n- #13 Pick the plan", self.load()["pulls"][0]["body"])
 
     def test_a_fixer_that_declines_every_finding_ends_the_review(self):
         self.ds("review", 10)
