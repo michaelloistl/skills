@@ -33,6 +33,7 @@ TEST_PATH = re.compile(r"(^|/)(tests?|spec|__tests__)/|(^|/)test_[^/]*$|_test\.[
 RUNNER_FILES = {"yarn": "package.json", "npm": "package.json", "pnpm": "package.json", "bun": "package.json",
                 "make": "Makefile", "rake": "Rakefile", "just": "justfile"}
 IN_PROGRESS, BLOCKED = "agent:in-progress", "agent:blocked"
+BY_HAND = {"ready-for-hitl", "ready-for-human"}
 LABEL_COLORS = {IN_PROGRESS: "0E8A16", BLOCKED: "B60205"}
 SPEC_PREFIX = "agent/local-spec-{n}-"
 
@@ -186,8 +187,8 @@ def blockers_of(body, repo=None):
 
 
 def build_plan(spec, issues, heads, native_blockers=None, outside_states=None, repo=None):
-    """The run's plan from tracker and branch facts alone: slices in build order, each `closed`, `waiting` on an
-    open issue outside the spec, or `todo`."""
+    """The run's plan from tracker and branch facts alone: slices in build order, each `closed`, `hitl` (a person's,
+    by its label), `waiting` on an open issue this run will not close, or `todo`."""
     native_blockers, outside_states = native_blockers or {}, outside_states or {}
     n = spec["number"]
     plan = {"spec": n, "title": spec.get("title", ""), "refuse": None}
@@ -223,15 +224,28 @@ def build_plan(spec, issues, heads, native_blockers=None, outside_states=None, r
         plan["refuse"] = f"several spec branches on origin: {', '.join(branches)}"
         return plan
     plan["spec_branch"] = branches[0] if branches else None
+    by_hand = {m for m, i in slices.items() if i.get("state") != "closed" and BY_HAND & set(i.get("labels") or ())}
     out = []
     for m in order:
         i = slices[m]
         waiting_on = [b for b in external[m] if outside_states.get(b) != "closed"]
-        state = "closed" if i.get("state") == "closed" else "waiting" if waiting_on else "todo"
+        waiting_on += [b for b in edges[m] if b in by_hand]
+        state = ("closed" if i.get("state") == "closed" else "hitl" if m in by_hand
+                 else "waiting" if waiting_on else "todo")
         out.append({"number": m, "title": i.get("title", ""), "state": state, "blockers": edges[m],
                     "waiting_on": waiting_on if state == "waiting" else []})
     plan["slices"] = out
     return plan
+
+
+def to_build(plan):
+    """The open slices this run still has to land."""
+    return [s for s in plan.get("slices", []) if s["state"] not in ("closed", "hitl")]
+
+
+def landed_line(plan):
+    hand = [f"#{s['number']}" for s in plan["slices"] if s["state"] == "hitl"]
+    return f"all {len(plan['slices']) - len(hand)} slices landed" + (f", by hand: {', '.join(hand)}" if hand else "")
 
 
 def render(plan):
@@ -836,6 +850,10 @@ def parse_report(log):
 
 # build
 
+class Stuck(Exception):
+    """A slice its agent stopped on before changing anything: the slices that do not need it can still be built."""
+
+
 def halt(run, why, m=None):
     """Stop the run for the operator: the slice labelled blocked, a status comment on the spec, the status file. The
     slice keeps its start, so a resumed build judges every commit since."""
@@ -845,7 +863,7 @@ def halt(run, why, m=None):
     comment(run, run.spec, f"{first}\n\nResume with `/drive-spec {run.spec}` once it is settled.")
     rec = run.current().get("slice") or {}
     kept = {"slice": dict(rec, halted=True)} if m and rec.get("number") == m else {}
-    run.status(state="halted", summary=first, next=f"/drive-spec {run.spec}", agents=None, **kept)
+    run.status(state="halted", summary=first, next=f"drive-spec build {run.spec}", agents=None, **kept)
     print(first, flush=True)
     return HALTED
 
@@ -919,6 +937,8 @@ def drive_slice(run, s, branch):
                 return halt(run, f"its agent gave no valid report: {e}; log {log}", m)
             continue
         if not rep["done"]:
+            if git(run.wt, "rev-parse", "HEAD") == rec["start"] and not uncommitted(run.wt):
+                raise Stuck(f"its agent stopped: {rep['summary']}")
             return halt(run, f"its agent stopped: {rep['summary']}; log {log}", m)
         changed = uncommitted(run.wt)
         if changed:
@@ -929,7 +949,7 @@ def drive_slice(run, s, branch):
         if len(rep["sha"]) < 7 or not head.startswith(rep["sha"]):
             return halt(run, f"its report names {rep['sha'] or 'no SHA'}, but {run.wt} is at {head}", m)
         if head == rec["start"]:
-            return halt(run, "its agent reported done with no commit", m)
+            raise Stuck("its agent reported done with no commit")
         named = "\n".join(rep["deviations"])
         undeclared = [g for g in guarded_changes(run.wt, run.gate(), rec["start"]) if g.split(" (")[0] not in named]
         if undeclared:
@@ -990,25 +1010,33 @@ def cmd_build(spec, base):
     run.status(step="build", state="running", branch=branch, summary=f"spec worktree on {branch}",
                next=f"drive-spec build {spec}", question=None)
     print(f"worktree {run.wt} on {branch}", flush=True)
+    stuck = {}
     while True:
         plan = make_plan(run)
         if plan["refuse"]:
             return halt(run, plan["refuse"])
         closed = {s["number"] for s in plan["slices"] if s["state"] == "closed"}
-        open_ = [s for s in plan["slices"] if s["state"] != "closed"]
+        open_ = to_build(plan)
         if not open_:
-            run.status(step="review", state="running", summary=f"all {len(plan['slices'])} slices landed",
-                       next=f"drive-spec review {spec}")
-            print(f"done: all {len(plan['slices'])} slices landed\nnext: drive-spec review {spec}")
+            run.status(step="review", state="running", summary=landed_line(plan), next=f"drive-spec review {spec}")
+            print(f"done: {landed_line(plan)}\nnext: drive-spec review {spec}")
             return 0
-        current = (run.current().get("slice") or {}).get("number")
-        s = next((x for x in open_ if x["number"] == current), None)
-        s = s or next((x for x in open_ if x["state"] == "todo" and set(x["blockers"]) <= closed), None)
+        ready = [x for x in open_ if x["state"] == "todo" and set(x["blockers"]) <= closed and x["number"] not in stuck]
+        rec = run.current().get("slice") or {}
+        s = next((x for x in open_ if x["number"] == rec.get("number") and (x in ready or not rec.get("halted"))), None)
+        s = s or next(iter(ready), None)
         if not s:
-            waits = "; ".join(f"#{x['number']} on {', '.join(f'#{b}' for b in x['waiting_on'])}"
-                              for x in open_ if x["waiting_on"])
-            return halt(run, f"what is left waits on issues outside the spec: {waits}")
-        code = drive_slice(run, s, branch)
+            return halt(run, "; ".join([f"#{m}: {why}" for m, why in stuck.items()] +
+                                       [f"#{x['number']} waits on {', '.join(f'#{b}' for b in x['waiting_on'])}"
+                                        for x in open_ if x["waiting_on"]]))
+        try:
+            code = drive_slice(run, s, branch)
+        except Stuck as e:
+            stuck[s["number"]] = str(e)
+            add_label(run, s["number"], BLOCKED)
+            run.status(slice=None, agents=None)
+            print(f"stuck #{s['number']}: {e}", flush=True)
+            continue
         if code:
             return code
 
@@ -1025,33 +1053,43 @@ def sync_base(run, base):
     git(run.wt, "push", "--quiet", "origin", "HEAD")
 
 
+KINDS = ("bug", "rule", "improvement", "judgement")
+
+
 def findings_of(path):
     try:
         data = json.loads(Path(path).read_text())
     except ValueError as e:
         raise Failed(f"{path} is not JSON: {e}", REFUSE)
     findings = data.get("findings") if isinstance(data, dict) else None
-    if not isinstance(findings, list) or not all(isinstance(x, dict) and x.get("kind") in ("bug", "rule", "judgement")
-                                                  for x in findings):
-        raise Failed(f"{path}: `findings` is a list of bug, rule and judgement findings, as REVIEWER.md says", REFUSE)
+    if not isinstance(findings, list) or not all(isinstance(x, dict) and x.get("kind") in KINDS for x in findings):
+        raise Failed(f"{path}: `findings` is a list of {', '.join(KINDS)} findings, as REVIEWER.md says", REFUSE)
     return findings
 
 
-def cmd_review(spec, none_fixed=False):
-    """One review pass: base merged in and the gate on it, the reviewer brief, then the fixer brief for its bug and
-    rule findings, then the gate on the fix. Judgement findings go to the spec PR for the operator."""
+def unfixed(findings):
+    return [x for x in findings if x["kind"] != "judgement" and not x.get("declined") and not x.get("fixed")]
+
+
+def cmd_review(spec):
+    """One review pass: base merged in and the gate on it, the reviewer brief, then the fixer brief for every
+    finding but the judgement ones, then the gate on the fix. Judgement findings go to the spec PR for the operator; one
+    the operator accepts, marked `improvement` in the findings file, reopens the fix without a new review."""
     run = Run(spec)
     hold(run.common, f"spec-{spec}")
     settle(run)
     plan = make_plan(run)
-    open_ = [f"#{s['number']}" for s in plan.get("slices", []) if s["state"] != "closed"]
+    open_ = [f"#{s['number']}" for s in to_build(plan)]
     if plan["refuse"] or open_:
         raise Failed(plan["refuse"] or f"slices still open: {', '.join(open_)}; run `drive-spec build {spec}`", REFUSE)
     state = run.notes_json("review.json", {})
     nxt = f"drive-spec review {spec}"
     if state.get("done") and state.get("done_head") == git(run.wt, "rev-parse", "HEAD"):
-        print(f"review done\nnext: drive-spec qa {spec}")
-        return 0
+        if not unfixed(findings_of(state["findings"])):
+            print(f"review done\nnext: drive-spec qa {spec}")
+            return 0
+        state = {"synced": True, "head": state["done_head"], "findings": state["findings"]}
+        run.write_notes_json("review.json", state)
     if state.get("done"):
         print(f"HEAD moved past the reviewed {state.get('done_head', '')[:12]}: reviewing again", flush=True)
         state = {}
@@ -1070,7 +1108,7 @@ def cmd_review(spec, none_fixed=False):
             return halt(run, f"the spec branch is red after merging origin/{run.base()}: {line}")
         out = run.notes / "review" / f"findings-{head[:12]}.json"
         if not out.exists():
-            slices = ", ".join(f"#{s['number']}" for s in plan["slices"])
+            slices = ", ".join(f"#{s['number']}" for s in plan["slices"] if s["state"] != "hitl")
             brief = write_brief(run, f"review/brief-{head[:12]}.md", fill(HERE.parent / "review-fix-pr" / "REVIEWER.md", {
                 "path": run.wt, "base": f"origin/{run.base()}", "head": head, "out": out,
                 "spec pointer": f"issue #{spec} and its slices {slices}, each read with `gh issue view <n> --comments`"}))
@@ -1082,19 +1120,17 @@ def cmd_review(spec, none_fixed=False):
         state = {"synced": True, "head": head, "findings": str(out)}
         run.write_notes_json("review.json", state)
     findings = findings_of(state["findings"])
-    to_fix = [x for x in findings if x["kind"] != "judgement" and not x.get("declined")]
+    to_fix = unfixed(findings)
     judgement = [x for x in findings if x["kind"] == "judgement"]
     judgement += [dict(x, finding=f"Declined by the fixer: {x['finding']} ({x['declined']})")
                   for x in findings if x["kind"] != "judgement" and x.get("declined")]
     head = git(run.wt, "rev-parse", "HEAD")
-    if none_fixed:
-        judgement += [dict(x, finding=f"Declined by the fixer: {x['finding']}") for x in to_fix]
-        to_fix = []
-    elif to_fix and head == state["head"]:
+    if to_fix and head == state["head"]:
         brief = write_brief(run, f"review/fix-{state['head'][:12]}.md", fill(HERE / "FIXER.md", {
             "path": run.wt, "findings": state["findings"], "spec": spec}))
+        run.status(step="review", state="running", summary=f"fixing {len(to_fix)} finding(s)", next=nxt)
         print(f"next: a fixer subagent on model `{model_of(run, 'fixer')}` with the prompt `Read {brief} and follow "
-              f"it.`; then `{nxt}`, or `{nxt} --none-fixed` when it declines every finding")
+              f"it.`; then `{nxt}`. Left to the operator: {len(judgement)} judgement call(s) in {state['findings']}")
         return 0
     if head != state["head"]:
         try:
@@ -1107,11 +1143,14 @@ def cmd_review(spec, none_fixed=False):
             print(f"next: send the fixer this red with its failing tail, then `{nxt}`")
             return RED
         git(run.wt, "push", "--quiet", "origin", "HEAD")
+    for x in to_fix:
+        x["fixed"] = True
+    Path(state["findings"]).write_text(json.dumps({"head": state["head"], "findings": findings}, indent=2) + "\n")
     state.update(done=True, done_head=git(run.wt, "rev-parse", "HEAD"), judgement=judgement)
     run.write_notes_json("review.json", state)
     run.status(step="qa-pr", state="running", next=f"drive-spec qa {spec}",
                summary=f"review done: {len(to_fix)} fixed, {len(judgement)} judgement call(s) left")
-    print(f"review done: {len(to_fix)} bug and rule finding(s) fixed, {len(judgement)} judgement call(s) left\n"
+    print(f"review done: {len(to_fix)} finding(s) fixed, {len(judgement)} judgement call(s) left\n"
           f"next: drive-spec qa {spec}")
     return 0
 
@@ -1153,7 +1192,7 @@ def cmd_ask(spec, question):
     comment(run, spec, f"drive-spec asks: {question}\n\nAnswer with a comment that opens `Operator decision.`, then "
                        f"resume with `/drive-spec {spec}`.")
     run.status(state="waiting", question=question, question_blocking=True,
-               summary=f"waiting on an answer: {question}", next=f"/drive-spec {spec}")
+               summary=f"waiting on an answer: {question}", next=f"drive-spec build {spec}")
     print(f"asked on #{spec}; the run stops until the operator answers")
     return HALTED
 
@@ -1182,7 +1221,7 @@ def cmd_finish(spec, outcome, why):
             raise Failed("a halt needs --why", REFUSE)
         return halt(run, why)
     plan = make_plan(run)
-    open_ = [f"#{s['number']}" for s in plan.get("slices", []) if s["state"] != "closed"]
+    open_ = [f"#{s['number']}" for s in to_build(plan)]
     if plan["refuse"] or open_:
         raise Failed(plan["refuse"] or f"not done: {', '.join(open_)} still open", REFUSE)
     review = run.notes_json("review.json", {})
@@ -1204,10 +1243,9 @@ def cmd_finish(spec, outcome, why):
     gh("-X", "PATCH", f"repos/{run.repo}/pulls/{pr['number']}", "-f",
        f"body={pr_body(run, run.notes_json('landed.json', []), judgement, head)}", "--silent")
     remove_label(run, spec, IN_PROGRESS)
-    first = (f"drive-spec done: all {len(plan['slices'])} slices landed, "
+    first = (f"drive-spec done: {landed_line(plan)}, "
              f"{len(judgement)} judgement call(s) left from review. Spec PR #{pr['number']}.")
     comment(run, spec, first)
-    git(run.repo_dir, "worktree", "remove", "--force", str(run.wt))
     run.status(step="done", state="done", summary=first, next="none", pr_url=pr["url"])
     print(first)
     return 0
@@ -1235,7 +1273,6 @@ def main():
     c.add_argument("--gate")
     c = sub.add_parser("review", help="one review pass: reviewer brief, fixer brief, gate; prints what is next")
     c.add_argument("spec", type=int)
-    c.add_argument("--none-fixed", action="store_true", help="the fixer declined every finding")
     c = sub.add_parser("qa", help="print the QA subagent's prompt for the spec PR")
     c.add_argument("spec", type=int)
     c = sub.add_parser("ask", help="post a question for the operator on the spec and stop the run; exit 3")
@@ -1256,7 +1293,7 @@ def main():
         if a.cmd == "verify":
             return cmd_verify(a.name, a.worktree, a.gate)
         if a.cmd == "review":
-            return cmd_review(a.spec, a.none_fixed)
+            return cmd_review(a.spec)
         if a.cmd == "qa":
             return cmd_qa(a.spec)
         if a.cmd == "ask":

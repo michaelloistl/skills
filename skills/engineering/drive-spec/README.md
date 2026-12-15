@@ -6,14 +6,14 @@ Builds a spec issue's slices one at a time on one spec branch, then reviews, QAs
 
 | Command | Does |
 |---|---|
-| `plan <spec> [--json] [--max-age S]` | slices in build order, each `closed`, `waiting` on an open issue outside the spec, or `todo`; exit 2 refuses the spec; `--max-age` reuses the last plan read when younger than S seconds |
+| `plan <spec> [--json] [--max-age S]` | slices in build order, each `closed`, `hitl` (labelled `ready-for-hitl` or `ready-for-human`: never built, never blocks the run), `waiting` on an open issue the run will not close, or `todo`; exit 2 refuses the spec; `--max-age` reuses the last plan read when younger than S seconds |
 | `build <spec> [--base B]` | opens the spec worktree, then per slice: implementer agent, report check, gate, push, close; exit 3 halts |
 | `verify <spec>` | the gate on the spec worktree's HEAD |
 | `verify <name> <worktree> --gate G` | any gate on any worktree, as `/review-fix-pr` runs it |
-| `review <spec> [--none-fixed]` | one review pass: base merged and gated, reviewer brief, fixer brief, gate on the fix |
+| `review <spec>` | one review pass: base merged and gated, reviewer brief, fixer brief, gate on the fix |
 | `qa <spec>` | the QA subagent's prompt for `/qa-pr` |
 | `ask <spec> <question>` | posts the question on the spec, sets the status `waiting` on it, and stops the run |
-| `finish <spec> done\|halted [--why]` | spec PR body, status comment, worktree removed; or a halt |
+| `finish <spec> done\|halted [--why]` | spec PR body and status comment; or a halt |
 | `next <spec>` | the command that carries the run on |
 
 Where it keeps things, under `$(git rev-parse --git-common-dir)/drive-spec/`:

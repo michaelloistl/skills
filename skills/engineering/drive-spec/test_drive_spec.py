@@ -43,6 +43,11 @@ class Plan(unittest.TestCase):
         p = self.plan([sub, issue(11, 10)], native_blockers={11: [14]})
         self.assertEqual([s["number"] for s in p["slices"]], [14, 11])
 
+    def test_a_slice_labelled_for_a_person_is_set_aside_and_what_needs_it_waits(self):
+        p = self.plan([dict(issue(11, 10), labels=["ready-for-hitl"]), issue(12, 10, [11]), issue(13, 10)])
+        self.assertEqual([s["state"] for s in p["slices"]], ["hitl", "waiting", "todo"])
+        self.assertEqual(p["slices"][1]["waiting_on"], [11])
+
     def test_refuses_a_spec_with_no_slices_a_slice_as_spec_and_a_cycle(self):
         self.assertIn("no slices", self.plan([issue(20, 99)])["refuse"])
         self.assertIn("slice, not a spec", ds.build_plan(issue(10, 5), [], [])["refuse"])
@@ -519,6 +524,39 @@ class Build(Cli):
         self.assertIn("the export needs a decision", self.comments(10)[-1])
         self.assertEqual(self.gate_runs(), 0)
 
+    def test_a_slice_stuck_with_nothing_built_leaves_the_independent_ones_to_build(self):
+        self.state["issues"]["13"] = self.issue(13, "Add the docs", "## Parent\n\n#10\n")
+        self.save()
+        self.mode(11, "stuck")
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        states = {n: i["state"] for n, i in self.load()["issues"].items()}
+        self.assertEqual((states["11"], states["12"], states["13"]), ("open", "open", "closed"))
+        self.assertEqual(self.spawns(11), ["start"])
+        self.assertIn("#11: its agent stopped: the export needs a decision", self.comments(10)[-1])
+        self.assertIn("agent:blocked", self.state["issues"]["11"]["labels"])
+        self.assertEqual(self.ds("next", 10).stdout.strip(), "drive-spec build 10")
+
+    def test_a_halted_slice_given_a_blocker_waits_for_it(self):
+        self.mode(11, "never-reports")
+        self.assertEqual(self.ds("build", 10).returncode, 3)
+        self.load()["issues"]["13"] = self.issue(13, "Add the model", "## Parent\n\n#10\n")
+        self.state["issues"]["11"]["body"] += "\n## Blocked by\n\n#13\n"
+        self.save()
+        self.mode(11, "touches-gate-silent")
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(r.stdout.index("started #13"), r.stdout.index("started #11"))
+
+    def test_a_slice_for_a_person_does_not_hold_the_run(self):
+        self.state["issues"]["12"]["labels"] = ["ready-for-hitl"]
+        self.save()
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.spawns(12), [])
+        self.assertIn("done: all 1 slices landed, by hand: #12", r.stdout)
+        self.assertIn("reviewer subagent", self.ds("review", 10).stdout)
+
     def test_a_missing_report_is_asked_for_once(self):
         self.mode(11, "noreport")
         self.assertEqual(self.ds("build", 10).returncode, 0)
@@ -659,14 +697,46 @@ class Review(Cli):
         self.git(self.wt, "commit", "-qam", "Fix the slice")
         r = self.ds("review", 10)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("review done: 1 bug and rule finding(s) fixed, 1 judgement call(s) left", r.stdout)
+        self.assertIn("review done: 1 finding(s) fixed, 1 judgement call(s) left", r.stdout)
         r = self.ds("finish", 10, "done")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         body = self.load()["pulls"][0]["body"]
         self.assertTrue(body.startswith("Refs #10"))
         self.assertIn("## Left from review\n\n- slice-12.txt:1 Rename. Recommend: Call it y.", body)
-        self.assertFalse(self.wt.exists())
+        self.assertTrue(self.wt.exists())
         self.assertEqual(self.status()["state"], "done")
+
+    def test_a_judgement_the_operator_accepts_is_fixed_and_gated_with_no_new_review(self):
+        self.ds("review", 10)
+        self.findings({"kind": "bug", "path": "slice-11.txt", "line": 1, "finding": "Wrong.", "fails": "x"},
+                      {"kind": "judgement", "path": "slice-12.txt", "line": 1, "finding": "Rename.", "recommend": "y"})
+        self.ds("review", 10)
+        (self.wt / "slice-11.txt").write_text("fixed\n")
+        self.git(self.wt, "commit", "-qam", "Fix the slice")
+        self.ds("review", 10)
+        self.assertEqual(self.ds("finish", 10, "done").returncode, 0)
+        out = next((self.notes / "review").glob("findings-*.json"))
+        data = json.loads(out.read_text())
+        data["findings"][1]["kind"] = "improvement"
+        out.write_text(json.dumps(data))
+        self.assertIn("fixer subagent", self.ds("review", 10).stdout)
+        self.assertEqual((self.status()["step"], self.status()["state"]), ("review", "running"))
+        self.assertEqual(self.ds("finish", 10, "done").returncode, 2)
+        (self.wt / "slice-12.txt").write_text("renamed\n")
+        self.git(self.wt, "commit", "-qam", "Rename")
+        runs = self.gate_runs()
+        r = self.ds("review", 10)
+        self.assertIn("review done: 1 finding(s) fixed, 0 judgement call(s) left", r.stdout)
+        self.assertEqual(self.gate_runs(), runs + 1)
+        self.assertEqual(self.ds("finish", 10, "done").returncode, 0)
+        self.assertNotIn("Left from review", self.load()["pulls"][0]["body"])
+
+    def test_a_fixer_that_declines_every_finding_ends_the_review(self):
+        self.ds("review", 10)
+        self.findings({"kind": "bug", "path": "slice-11.txt", "line": 1, "finding": "One.", "fails": "x",
+                       "declined": "it is right"})
+        r = self.ds("review", 10)
+        self.assertIn("review done: 0 finding(s) fixed, 1 judgement call(s) left", r.stdout)
 
     def test_a_finding_the_fixer_declines_goes_to_the_operator(self):
         self.ds("review", 10)
@@ -680,7 +750,7 @@ class Review(Cli):
         (self.wt / "slice-11.txt").write_text("fixed\n")
         self.git(self.wt, "commit", "-qam", "Fix the slice")
         r = self.ds("review", 10)
-        self.assertIn("review done: 2 bug and rule finding(s) fixed, 1 judgement call(s) left", r.stdout)
+        self.assertIn("review done: 2 finding(s) fixed, 1 judgement call(s) left", r.stdout)
         self.assertEqual(self.ds("finish", 10, "done").returncode, 0)
         self.assertIn("Declined by the fixer: Three. (it is how the spec asks for it)", self.load()["pulls"][0]["body"])
 
@@ -721,7 +791,7 @@ class Review(Cli):
         r = self.ds("ask", 10, "CSV or XLSX?")
         self.assertEqual(r.returncode, 3)
         self.assertIn("drive-spec asks: CSV or XLSX?", self.comments(10)[-1])
-        self.assertEqual(self.ds("next", 10).stdout.strip(), "/drive-spec 10")
+        self.assertEqual(self.ds("next", 10).stdout.strip(), "drive-spec build 10")
         st = self.status()
         self.assertEqual((st["state"], st["question"], st["question_blocking"]), ("waiting", "CSV or XLSX?", True))
         dispatch = ds.HERE.parent / "dispatch" / "dispatch"

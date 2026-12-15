@@ -1,6 +1,6 @@
 ---
 name: review-fix-pr
-description: "Review a PR or branch for bugs, spec gaps and broken rules; on a PR, post the review, fix its bug and rule findings, and reply. Use for any code review, in place of /code-review."
+description: "Review a PR or branch for bugs, spec gaps and broken rules; on a PR, post the review, fix what it found, and reply. Use for any code review, in place of /code-review."
 ---
 
 # review-fix-pr
@@ -8,7 +8,7 @@ description: "Review a PR or branch for bugs, spec gaps and broken rules; on a P
 `/review-fix-pr [<pr>] [--review-only]`
 `/review-fix-pr --branch [<base>]`
 
-Two passes over one PR: one reviews the PR and posts the review, a second fixes its **bug** and **rule** findings, pushes, and replies thread by thread. **Judgement** findings go to the owner in the review's summary and are never fixed. `<pr>` defaults to the PR whose head is the current branch.
+Two passes over one PR: one reviews the PR and posts the review, a second fixes its **bug**, **rule** and **improvement** findings, pushes, and replies thread by thread. **Judgement** findings go to the owner in the review's summary and are never fixed. `<pr>` defaults to the PR whose head is the current branch.
 
 `--branch` reviews the current branch against `<base>` (default: the repository's default branch) with no PR: run [`REVIEWER.md`](REVIEWER.md) on the current checkout, with `<path>` the checkout's root, `<base>` `origin/<base>`, `<head>` `HEAD`, `<out>` `/tmp/branch-<name>.findings.json` (`<name>` the branch name, `/` as `-`), the spec pointer "none" unless the branch name names an issue (`#<n>` then), and the `<If PR: …>` sentence dropped; print its findings grouped by kind, and stop. Nothing is posted, fixed or pushed.
 
@@ -35,15 +35,15 @@ repo=$(git remote get-url origin | sed -E 's#(\.git)?/*$##' | awk -F'[/:]' '{pri
 
    ```sh
    jq '{event: "COMMENT",
-     body: ("review-fix-pr: \([.findings[] | select(.kind == "bug")] | length) bug, \([.findings[] | select(.kind == "rule")] | length) rule, \([.findings[] | select(.kind == "judgement")] | length) judgement."
-       + ([.findings[] | select(.kind != "judgement" and (.line | not)) | "\n- **\(.kind)**: \(.finding) \(.fails // .rule)"] | join(""))
+     body: ("review-fix-pr: \([.findings[] | select(.kind == "bug")] | length) bug, \([.findings[] | select(.kind == "rule")] | length) rule, \([.findings[] | select(.kind == "improvement")] | length) improvement, \([.findings[] | select(.kind == "judgement")] | length) judgement."
+       + ([.findings[] | select(.kind != "judgement" and (.line | not)) | "\n- **\(.kind)**: \(.finding) \(.fails // .rule // .recommend)"] | join(""))
        + (if any(.findings[]; .kind == "judgement") then "\n\n### For you\n" + ([.findings[] | select(.kind == "judgement") | "- \(.path // "")\(if .line then ":\(.line)" else "" end) \(.finding) Recommend: \(.recommend)"] | join("\n")) else "" end)),
      comments: [.findings[] | select(.kind != "judgement" and .line) | {path, line, side: "RIGHT",
-       body: (if .kind == "bug" then "**Bug.** \(.finding)\n\nFails: \(.fails)" else "**Rule.** \(.finding)\n\n> \(.rule)" end)}]}' \
+       body: (if .kind == "bug" then "**Bug.** \(.finding)\n\nFails: \(.fails)" elif .kind == "rule" then "**Rule.** \(.finding)\n\n> \(.rule)" else "**Improvement.** \(.finding) \(.recommend)" end)}]}' \
      /tmp/pr-<n>.findings.json > /tmp/pr-<n>.review.json
    ```
 
-   Post it: `gh api --method POST repos/$repo/pulls/<n>/reviews --input /tmp/pr-<n>.review.json`; if the API rejects an inline line, move that comment into the body and post again. Record the returned review id. Done when the review is on the PR. With `--review-only`, or with no bug or rule finding, skip to step 6.
+   Post it: `gh api --method POST repos/$repo/pulls/<n>/reviews --input /tmp/pr-<n>.review.json`; if the API rejects an inline line, move that comment into the body and post again. Record the returned review id. Done when the review is on the PR. With `--review-only`, or with nothing but judgement findings, skip to step 6.
 
 4. **Fix.** Dispatch a fixer subagent with FIXER.md filled in. When it reports, run the verify command. Red goes back to the same fixer (SendMessage) with the failing tail, and its next report to the verify command again. Done when the verify command prints green on the fixer's HEAD, with its commits and one reply per addressed comment id. The fixer reporting red, or `verify` refusing after reds in a row, halts the run: print its reason and the worktree path, leave the worktree, push nothing, and post the status comment.
 
