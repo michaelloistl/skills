@@ -25,7 +25,8 @@ claude plugin test mods/drive-spec-view
 - **Which run:** it follows the pane it opened beside, reading that pane's folder every 5 seconds through the Rex API. The run shown is, first match wins:
   1. the one you picked: in the run strip until `esc` or until it leaves the strip, in the picker until `esc`. Either lets go once the followed pane starts an active run it wasn't driving when you picked
   2. of the runs that pane drove, a `running` or `waiting` one, else the latest `updated_at`. The pane's runs are those whose status file names it in `pane`, and those `dispatch status --json` matches to it by their `spec-<n>` or `drive-spec-<n>` label or title. Runs dispatch has acked count only when every one is acked.
-  3. the repo's only `running` or `waiting` run
+  3. the spec its Claude session is named for (`spec-<n>` or `drive-spec-<n>`). It also outranks the pane's finished runs when the pane has not driven that spec. Before the run writes its status file the view reads `not started`, with the plan's slices, or why drive-spec refuses the spec
+  4. the repo's only `running` or `waiting` run
   
   With no match, it shows the picker.
 - **Picker:** `s` lists the runs as cards from `dispatch status --json` for the followed repo plus any `--repos`, waiting first, leaving out acked ones. `⏎` shows a run and holds it until `esc`. The picker covers the whole repo, the run strip only the followed pane.

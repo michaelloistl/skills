@@ -904,6 +904,7 @@ class App:
             self.session_id = head['id'] if head else os.path.basename(transcript)[:-len('.jsonl')]
             self.cwd = cwd_of(transcript) or self.cwd
         self.common, self.repo = '', None
+        self.usage_cache = {}  # agent log: ((mtime, size), its latest limits)
         self.lock = threading.Lock()
         self.turns = Turns()  # the session's own turns, read as its transcript grows
         self.pi_agents = PiAgents()  # a pi session's subagents, read as its session file grows
@@ -1125,6 +1126,11 @@ class App:
 
     # ── drawing
 
+    def usage(self, now):
+        """The followed session's account's limits: its status line's file, merged with the latest readings in the
+        repo's drive-spec agent logs, as headless agents draw no status line."""
+        return dsv.merge_usage(read_usage(config_of(self.transcript)), *dsv.log_usages(self.common, now, self.usage_cache))
+
     def header(self):
         if self.lost:
             return self.lost
@@ -1174,7 +1180,7 @@ class App:
                 gh = {n: e['gh'] for n, e in self.gh.items() if e['gh']}
                 self.lines, self.spans, self.head = render(self.items, cols, now, self.selected, self.header(),
                                                            self.gh_loading, self.repo, gh,
-                                                           read_usage(config_of(self.transcript)))
+                                                           self.usage(now))
                 if anchor and anchor[0] in self.spans:  # hold the card at the top of the view where it was
                     self.scroll = self.spans[anchor[0]][0] - self.head + anchor[1]
                 hints = LIST_HINTS

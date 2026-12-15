@@ -42,6 +42,7 @@ SKILL_DIRS = [os.path.join(HOME, '.claude-on', 'skills'), os.path.join(HOME, '.c
 STEPS = ['resolve', 'guard', 'worktree', 'preview', 'explore', 'build', 'review', 'confirm', 'cleanup',
          'review-pr', 'qa-pr']
 ACTIVE = ('running', 'waiting')
+UNSTARTED = 'not started'  # a spec the followed session is named for, before its run writes a status file
 
 # ── data ────────────────────────────────────────────────────────────────────
 
@@ -293,13 +294,19 @@ def strip_runs(runs, block, dispatch_rows):
              'pr_url': mine[n].get('pr_url')} for n in sorted(mine, reverse=True) if n not in acked]
 
 
-def pick_run(runs, block, dispatch_rows):
-    """The spec the followed block drives, and why: its pane in a status file, dispatch's match, or the only active run."""
+def pick_run(runs, block, dispatch_rows, named=None):
+    """The spec the followed block drives, and why: its pane in a status file, dispatch's match, the spec its Claude
+    session is named for (`named`), or the only active run."""
     mine = pane_runs(runs, block, dispatch_rows)
     if mine:
         live = {n: mine[n] for n in (r['spec'] for r in strip_runs(runs, block, dispatch_rows))} or mine
         # A pane can drive one run after another: the live one, else the latest.
-        return max(live, key=lambda n: (live[n].get('state') in ACTIVE, live[n].get('updated_at') or '', n)), 'pane'
+        best = max(live, key=lambda n: (live[n].get('state') in ACTIVE, live[n].get('updated_at') or '', n))
+        # A session named for a spec the pane has not driven yet is about to: it outranks the pane's finished runs.
+        if named is None or named in mine or live[best].get('state') in ACTIVE:
+            return best, 'pane'
+    if named is not None:
+        return named, 'named'
     active = [n for n, r in runs.items() if r.get('state') in ACTIVE]
     if len(active) == 1:
         return active[0], 'only active run'
@@ -408,6 +415,23 @@ def account_config(pid=None, session_id=None, configs=None):
     return None
 
 
+def named_spec(pid, configs=None):
+    """The spec the followed Claude session is named for (`spec-<n>` or `drive-spec-<n>`), from its
+    `<config>/sessions/<pid>.json`, else None: known before the run writes its status file."""
+    config = account_config(pid, configs=configs)
+    session = read_json(os.path.join(config, 'sessions', f'{pid}.json')) if config else None
+    m = re.fullmatch(r'(?:drive-)?spec-(\d+)', str((session or {}).get('name') or '').strip())
+    return int(m.group(1)) if m else None
+
+
+def unstarted_run(spec, common, repo, plan):
+    """What stands in for the status file of a spec with no run yet."""
+    refuse = (plan or {}).get('refuse')
+    return {'spec': spec, 'state': UNSTARTED, 'step': '', 'common': common, 'repo_dir': repo_root(common), 'repo': repo,
+            'summary': f'drive-spec refuses it: {refuse}' if refuse else
+            f'No run yet: /drive-spec {spec} starts one.'}
+
+
 def read_usage(config):
     """An account's plan usage as its Claude Code status line last saw it, from `<config>/rate-limits.json`:
     `{rate_limits: {five_hour, seven_day}, at}`, else None. chief-of-staff-view's `save-rate-limits.sh` writes it."""
@@ -457,6 +481,28 @@ def merge_usage(*readings):
                 out[k] = lim
         at = max([x for x in (at, u.get('at')) if x], default=None)
     return {'rate_limits': out, **({'at': at} if at else {})} if out else None
+
+
+def log_usages(common, now, cache):
+    """The limits in a repo's most recently written agent logs, each read again only once it changes: `cache` maps a
+    log to ((mtime, size), its reading)."""
+    logs = []
+    for path in glob.glob(os.path.join(common, 'drive-spec', 'spec-*', 'logs', '*.log')) if common else []:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if now - st.st_mtime < USAGE_LOG_S:
+            logs.append((st.st_mtime, st.st_size, path))
+    out = []
+    for stamp, size, path in sorted(logs, reverse=True)[:USAGE_LOGS]:
+        if cache.get(path, (None,))[0] != (stamp, size):
+            try:
+                cache[path] = ((stamp, size), logged_usage(tail_lines(path)))
+            except OSError:
+                continue
+        out.append(cache[path][1])
+    return out
 
 
 def tail_argv(log, block):
@@ -939,7 +985,8 @@ def render_run(model, width):
     updated = parse_time(st.get('updated_at') or '')
     age = now - updated if updated else None
     stalled = age is not None and age > STALE_RUN_S and state == 'running'
-    where = f'step {STEPS.index(step) + 1} of {len(STEPS)} · {step}' if step in STEPS else f'step {step}'
+    where = f'step {STEPS.index(step) + 1} of {len(STEPS)} · {step}' if step in STEPS else \
+        '' if state == UNSTARTED else f'step {step}'
     inner = [[chip(state.upper(), color), Seg('  ' + where, bold=True, flex=True)], []]
     updated_seg = [Seg(f'updated {ago(age)} ago', fg='error' if stalled else 'subtle', bold=stalled)] \
         if age is not None else None
@@ -1119,6 +1166,7 @@ class App:
         self.plan_forced = False
         self.pick_open = False  # the picker opened with s
         self.log_choice = []  # slices `l` asks between, while it asks
+        self.named, self.remote = None, ''  # the spec the followed session is named for, its repo's origin
         self.pane_pid = None  # the followed pane's foreground process: its Claude account's usage shows
         self.model = {'spec': None, 'status': None, 'plan': None, 'slices': [], 'picker': [], 'picking': False,
                       'selected': None, 'strip': [], 'prs': {}, 'following': 'starting…', 'loading': False, 'error': None, 'now': time.time()}
@@ -1148,31 +1196,22 @@ class App:
             except (RuntimeError, ValueError) as err:
                 lost = f'lost the followed pane: {err}'
         common = common_dir_of(cwd)
+        changed = common != self.common
+        named = named_spec(pid)
+        remote = '' if changed else self.remote
+        if named is not None and common and not remote:
+            try:
+                remote = run(['git', 'remote', 'get-url', 'origin'], cwd=cwd, timeout=10).strip()
+            except RuntimeError:
+                pass
         with self.lock:
-            changed = common != self.common
             self.cwd, self.common, self.lost, self.pane_pid = cwd, common, lost, pid
+            self.named, self.remote = named if common else None, remote
         if changed:
             self.last_dispatch = 0.0
 
     def log_usages(self, now):
-        """The limits in the followed repo's most recently written agent logs, each read again only once it changes."""
-        logs = []
-        for path in glob.glob(os.path.join(self.common, 'drive-spec', 'spec-*', 'logs', '*.log')) if self.common else []:
-            try:
-                st = os.stat(path)
-            except OSError:
-                continue
-            if now - st.st_mtime < USAGE_LOG_S:
-                logs.append((st.st_mtime, st.st_size, path))
-        out = []
-        for stamp, size, path in sorted(logs, reverse=True)[:USAGE_LOGS]:
-            if self.usage_cache.get(path, (None,))[0] != (stamp, size):
-                try:
-                    self.usage_cache[path] = ((stamp, size), logged_usage(tail_lines(path)))
-                except OSError:
-                    continue
-            out.append(self.usage_cache[path][1])
-        return out
+        return log_usages(self.common, now, self.usage_cache)
 
     def repo_dirs(self):
         dirs = [repo_root(self.common)] if self.common else []
@@ -1273,12 +1312,13 @@ class App:
                                             new_pane_run(self.chosen_over, runs, self.block, self.dispatch_rows)):
                 self.chosen, self.chosen_in_strip = None, False
             spec, why = (self.chosen, 'chosen') if self.chosen is not None else \
-                pick_run(runs, self.block, self.dispatch_rows)
+                pick_run(runs, self.block, self.dispatch_rows, self.named)
             m = self.model
             m['picker'] = picker_rows(self.dispatch_rows, runs)
             m['strip'] = strip
             where = os.path.basename(repo_root(self.common)) if self.common else os.path.basename(self.cwd)
             m['following'] = self.lost or {'pane': f'{where} · the run in the followed pane',
+                                  'named': f'{where} · the spec the followed session is named for',
                                   'only active run': f'{where} · the only active run',
                                   'chosen': f'{where} · chosen by hand (s to change, esc to follow)'}.get(
                 why, f'{where} · no run in the followed pane')
@@ -1286,6 +1326,8 @@ class App:
                 m.update(spec=spec, plan=None, slices=[], selected=None, error=None)
                 self.scroll, self.plan_for = 0, None
             r = runs.get(spec) if spec is not None else None
+            if r is None and why == 'named':
+                r = unstarted_run(spec, self.common, self.remote, m['plan'])
             m['status'] = r
             m['picking'] = self.pick_open or spec is None
             m['now'] = now

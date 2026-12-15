@@ -124,6 +124,12 @@ class PickTest(unittest.TestCase):
         two = {**self.RUNS, 8: {'state': 'waiting'}}
         self.assertEqual(v.pick_run(two, 'block:z', []), (None, None))
 
+    def test_the_session_name_outranks_finished_runs_but_not_a_live_one(self):
+        self.assertEqual(v.pick_run(self.RUNS, 'block:z', [], 9), (9, 'named'))  # not the only active run
+        self.assertEqual(v.pick_run(self.RUNS, 'block:a', [], 9), (9, 'named'))
+        self.assertEqual(v.pick_run(self.RUNS, 'block:a', [], 5), (5, 'pane'))
+        self.assertEqual(v.pick_run(self.RUNS, 'block:b', [], 9), (6, 'pane'))
+
     def test_the_strip_lists_the_panes_unacked_runs_newest_first(self):
         runs = {497: {'pane': 'block:a', 'state': 'done', 'step': 'qa-pr'},
                 567: {'pane': 'block:a', 'state': 'running', 'step': 'build'},
@@ -212,6 +218,16 @@ class RenderTest(unittest.TestCase):
         self.assertIn('landed 5m ago', out)
         top, bottom = spans[9]
         self.assertEqual(bottom - top, 5)  # border, title, gap, agent, action, border
+
+    def test_a_spec_with_no_run_yet_shows_as_not_started_with_its_slices(self):
+        st = v.unstarted_run(7, '/r/.git', 'git@github.com:o/r.git', PLAN)
+        out, _ = self.text(self.model() | {'status': st})
+        self.assertIn(' NOT STARTED ', out)
+        self.assertIn('No run yet: /drive-spec 7 starts one.', out)
+        self.assertNotIn('▶', out)
+        self.assertNotIn('updated', out)
+        self.assertIn('─ ○ #10 ', out)
+        self.assertIn('refuses it: no slices', v.unstarted_run(7, '', '', {'refuse': 'no slices'})['summary'])
 
     def test_narrow_view_lists_the_steps_in_one_column(self):
         out, _ = self.text(self.model(), 40)
@@ -411,6 +427,16 @@ class AccountTest(unittest.TestCase):
         self.assertIsNone(v.read_usage(None))
 
 
+class NamedSpecTest(unittest.TestCase):
+    def test_the_followed_sessions_name_gives_its_spec(self):
+        config = tempfile.mkdtemp()
+        os.makedirs(os.path.join(config, 'sessions'))
+        for pid, name in ((1, 'spec-4934'), (2, 'drive-spec-7'), (3, 'review spec-7'), (4, None)):
+            with open(os.path.join(config, 'sessions', f'{pid}.json'), 'w') as f:
+                json.dump({'name': name}, f)
+        self.assertEqual([v.named_spec(p, [config]) for p in (1, 2, 3, 4, 5, None)], [4934, 7, None, None, None, None])
+
+
 class LoggedUsageTest(unittest.TestCase):
     def event(self, five, week, at):
         return json.dumps({'type': 'rate_limit_event', 'written_at': at, 'rate_limit_info': {'unifiedWindows': {
@@ -422,6 +448,23 @@ class LoggedUsageTest(unittest.TestCase):
         self.assertEqual(u['rate_limits']['five_hour'], {'used_percentage': 61, 'resets_at': 100})
         self.assertEqual(u['at'], v.event_time({'written_at': '2026-12-14T18:29:50Z'}).timestamp())
         self.assertIsNone(v.logged_usage([tool_line('Read', {}), 'not json']))
+
+    def test_a_repos_recent_logs_are_read_and_cached_until_they_change(self):
+        common = tempfile.mkdtemp()
+        logs = os.path.join(common, 'drive-spec', 'spec-7', 'logs')
+        os.makedirs(logs)
+        fresh, old = os.path.join(logs, 'agent-8.log'), os.path.join(logs, 'agent-9.log')
+        for path, five in ((fresh, 0.61), (old, 0.9)):
+            with open(path, 'w') as f:
+                f.write(self.event(five, 0.23, '2026-12-14T18:29:50Z') + '\n')
+        os.utime(fresh, (NOW, NOW))
+        os.utime(old, (NOW - 6 * 3600, NOW - 6 * 3600))
+        cache = {}
+        got = v.log_usages(common, NOW, cache)
+        self.assertEqual([u['rate_limits']['five_hour']['used_percentage'] for u in got], [61])
+        cache[fresh] = (cache[fresh][0], {'cached': True})
+        self.assertEqual(v.log_usages(common, NOW, cache), [{'cached': True}])
+        self.assertEqual(v.log_usages('', NOW, {}), [])
 
     def test_merging_takes_the_later_window_then_the_higher_share(self):
         status_line = {'at': 50, 'rate_limits': {'five_hour': {'used_percentage': 46, 'resets_at': 100},
