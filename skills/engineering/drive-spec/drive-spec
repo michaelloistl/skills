@@ -298,6 +298,9 @@ class Run:
             raise Failed(".claude/drive-spec.json: `verify` names the verify gate, a shell command", REFUSE)
         return gate
 
+    def slice_gate(self):
+        return self.config.get("sliceVerify") or self.gate()
+
     def max_reds(self):
         return int(self.config.get("maxReds") or MAX_REDS)
 
@@ -968,13 +971,13 @@ def drive_slice(run, s, branch):
         if not commits:
             raise Stuck("its agent reported done with no commit")
         named = "\n".join(rep["deviations"] + declared)
-        undeclared = [g for g in guarded_changes(run.wt, run.gate(), rec["start"]) if g.split(" (")[0] not in named]
+        undeclared = [g for g in guarded_changes(run.wt, f"{run.gate()}\n{run.slice_gate()}", rec["start"]) if g.split(" (")[0] not in named]
         if undeclared:
             if not resume("guarded", "; ".join(undeclared)):
                 return halt(run, f"its change touches what judges it: {'; '.join(undeclared)}", m)
             continue
         try:
-            green, line = verify(run.common, f"spec-{run.spec}", run.wt, run.gate(), run.max_reds(), run.minutes())
+            green, line = verify(run.common, f"spec-{run.spec}", run.wt, run.slice_gate(), run.max_reds(), run.minutes())
         except Failed as e:
             return halt(run, str(e), m)
         if not green:
@@ -1089,7 +1092,7 @@ def unfixed(findings):
 
 
 def cmd_review(spec):
-    """One review pass: base merged in and the gate on it, the reviewer brief, then the fixer brief for every
+    """One review pass: base merged in and the gate on it, a red going to a fixer, the reviewer brief, then the fixer brief for every
     finding but the judgement ones, then the gate on the fix. Judgement findings go to the spec PR for the operator; one
     the operator accepts, marked `improvement` in the findings file, reopens the fix without a new review."""
     run = Run(spec)
@@ -1122,7 +1125,16 @@ def cmd_review(spec):
                 return halt(run, f"the spec branch stays red: {e}")
             raise
         if not green:
-            return halt(run, f"the spec branch is red after merging origin/{run.base()}: {line}")
+            red = run.notes / "review" / f"red-{head[:12]}.json"
+            write_brief(run, f"review/{red.name}", json.dumps({"head": head, "findings": [
+                {"kind": "bug", "finding": "The verify gate is red on the spec branch.", "fails": line}]}, indent=2))
+            brief = write_brief(run, f"review/fix-red-{head[:12]}.md", fill(HERE / "FIXER.md", {
+                "path": run.wt, "findings": red, "spec": spec}))
+            run.status(step="review", state="running", summary=f"fixing a red gate at {head[:12]}", next=nxt)
+            print(f"next: a fixer subagent on model `{model_of(run, 'fixer')}` with the prompt `Read {brief} and follow "
+                  f"it.`; then `{nxt}`")
+            return RED
+        git(run.wt, "push", "--quiet", "origin", "HEAD")
         out = run.notes / "review" / f"findings-{head[:12]}.json"
         if not out.exists():
             slices = ", ".join(f"#{s['number']}" for s in plan["slices"] if s["state"] != "hitl")

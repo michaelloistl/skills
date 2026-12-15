@@ -569,6 +569,18 @@ class Build(Cli):
             self.assertIn("halted on #13: its agent gave no valid report", text)
             self.assertIn("#11: its agent stopped: the export needs a decision", text)
 
+    def test_slice_verify_judges_slices_and_the_gate_judges_the_review(self):
+        self.config({"verify": GATE, "sliceVerify": "sh slice.sh", "qa": False})
+        (self.repo / "slice.sh").write_text('echo slice >> "$COUNTER"\n')
+        self.git(self.repo, "add", "slice.sh")
+        self.git(self.repo, "commit", "-qm", "Add the slice gate")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.counter.read_text().split(), ["slice", "slice"])
+        self.assertIn("reviewer subagent", self.ds("review", 10).stdout)
+        self.assertEqual(self.counter.read_text().split(), ["slice", "slice", "run"])
+
     def test_a_slice_for_a_person_does_not_hold_the_run(self):
         self.state["issues"]["12"]["labels"] = ["ready-for-hitl"]
         self.save()
@@ -735,6 +747,24 @@ class Review(Cli):
         self.assertTrue(self.wt.exists())
         self.assertEqual(self.status()["state"], "done")
 
+    def test_a_red_before_the_review_goes_to_a_fixer_then_the_reviewer(self):
+        (self.wt / "RED").write_text("x\n")
+        self.git(self.wt, "add", "RED")
+        self.git(self.wt, "commit", "-qm", "Break the gate")
+        r = self.ds("review", 10)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("next: a fixer subagent", r.stdout)
+        self.assertEqual((self.status()["step"], self.status()["state"]), ("review", "running"))
+        red = json.loads(next((self.notes / "review").glob("red-*.json")).read_text())
+        self.assertIn(".log", red["findings"][0]["fails"])
+        self.git(self.wt, "rm", "-q", "RED")
+        self.git(self.wt, "commit", "-qm", "Mend the gate")
+        self.assertIn("reviewer subagent", self.ds("review", 10).stdout)
+        self.findings()
+        self.ds("review", 10)
+        r = self.ds("finish", 10, "done")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_a_judgement_the_operator_accepts_is_fixed_and_gated_with_no_new_review(self):
         self.ds("review", 10)
         self.findings({"kind": "bug", "path": "slice-11.txt", "line": 1, "finding": "Wrong.", "fails": "x"},
@@ -810,10 +840,9 @@ class Review(Cli):
         self.git(self.repo, "push", "-q", "origin", "main")
         runs = self.gate_runs()
         r = self.ds("review", 10)
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertNotIn("reviewer subagent", r.stdout)
         self.assertEqual(self.gate_runs(), runs + 1)
-        self.assertIn("red after merging origin/main", self.comments(10)[-1])
 
     def test_a_clean_review_needs_no_fixer(self):
         self.ds("review", 10)

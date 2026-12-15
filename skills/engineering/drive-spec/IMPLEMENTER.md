@@ -5,7 +5,7 @@
 ```markdown
 You are implementing one slice of a spec, on the spec branch.
 
-Worktree: <path>, on the spec branch. Every command runs there. Commit on the current branch; `drive-spec build` runs the verify gate with the full suite, pushes and closes the issue, so leave those and the tracker alone.
+Worktree: <path>, on the spec branch. Every command runs there. Commit on the current branch; `drive-spec build` runs the gate, pushes and closes the issue, so leave those and the tracker alone.
 
 Issue: #<m> (`gh issue view <m> --repo <repo> --comments`). Spec: #<spec> (`gh issue view <spec> --repo <repo> --comments`). A comment that opens `Operator decision.` overrides the issue and the spec where they differ. Earlier slices already landed on this branch: `git log --oneline` shows them. This slice starts at <start>.
 

@@ -7,7 +7,7 @@ Builds a spec issue's slices one at a time on one spec branch, then reviews, QAs
 | Command | Does |
 |---|---|
 | `plan <spec> [--json] [--max-age S]` | slices in build order, each `closed`, `hitl` (labelled `ready-for-hitl` or `ready-for-human`: never built; a slice that needs it waits), `waiting` on an open issue the run will not close, which halts the build once nothing else is ready, or `todo`; exit 2 refuses the spec; `--max-age` reuses the last plan read when younger than S seconds |
-| `build <spec> [--base B]` | opens the spec worktree, then per slice: implementer agent, report check, gate, push, close; exit 3 halts |
+| `build <spec> [--base B]` | opens the spec worktree, then per slice: implementer agent, report check, slice gate (`sliceVerify`, else `verify`), push, close; exit 3 halts |
 | `verify <spec>` | the gate on the spec worktree's HEAD |
 | `verify <name> <worktree> --gate G` | any gate on any worktree, as `/review-fix-pr` runs it |
 | `review <spec>` | one review pass: base merged and gated, reviewer brief, fixer brief, gate on the fix |

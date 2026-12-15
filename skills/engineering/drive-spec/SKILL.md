@@ -27,9 +27,10 @@ Hand work to subagents through context pointers: the brief file the script wrote
 
 1. **Resume or plan.** Run `drive-spec next <spec>` and run what it prints. A spec with no run yet gets `drive-spec plan <spec>`: exit 2 refuses the spec, so report its reason and stop; exit 0 goes on to step 2.
 
-2. **Build.** `drive-spec build <spec> [--base <branch>]`, in the background. It opens the spec worktree, then takes each ready slice in order, leaving those labelled `ready-for-hitl` or `ready-for-human` to a person: it launches an implementer agent on [`IMPLEMENTER.md`](IMPLEMENTER.md) in the spec worktree, checks its report and its commits, runs the verify gate, and sends a red back to the same agent until `maxReds` reds in a row; a red answered with no new commit halts at once. On green it pushes, opens the draft spec PR on the first slice, and closes the slice with a comment naming its commits. A change that deletes a test or edits a gate file must name it as a deviation. A slice its agent stops on before committing anything is set aside while the slices that do not need it are built; the run then halts naming it, as it does for a slice that waits on a person's, and when every slice is a person's. A halted slice resumes once its blockers are closed, with a fresh agent that keeps the slice's start, so every commit it made since is judged and listed; resuming a halted run starts its count of reds afresh. Done when it exits 0 with `next: drive-spec review`.
+2. **Build.** `drive-spec build <spec> [--base <branch>]`, in the background. It opens the spec worktree, then takes each ready slice in order, leaving those labelled `ready-for-hitl` or `ready-for-human` to a person: it launches an implementer agent on [`IMPLEMENTER.md`](IMPLEMENTER.md) in the spec worktree, checks its report and its commits, runs the slice gate, and sends a red back to the same agent until `maxReds` reds in a row; a red answered with no new commit halts at once. On green it pushes, opens the draft spec PR on the first slice, and closes the slice with a comment naming its commits. A change that deletes a test or edits a gate file must name it as a deviation. A slice its agent stops on before committing anything is set aside while the slices that do not need it are built; the run then halts naming it, as it does for a slice that waits on a person's, and when every slice is a person's. A halted slice resumes once its blockers are closed, with a fresh agent that keeps the slice's start, so every commit it made since is judged and listed; resuming a halted run starts its count of reds afresh. Done when it exits 0 with `next: drive-spec review`.
 
-3. **Review.** Run `drive-spec review <spec>` and do what it prints until it prints `review done`. It merges base into the spec branch and runs the gate on the merged head (red halts the run), then prints, in turn:
+3. **Review.** Run `drive-spec review <spec>` and do what it prints until it prints `review done`. It merges base into the spec branch and runs the verify gate on the merged head, then prints, in turn:
+   - a fixer brief for a red gate, until it is green or `maxReds` halts the run: hand it to a fixer subagent, then `review` again;
    - a reviewer brief, from [`../review-fix-pr/REVIEWER.md`](../review-fix-pr/REVIEWER.md): hand it to a reviewer subagent, which writes the findings file;
    - a fixer brief, [`FIXER.md`](FIXER.md), when there are bug, rule or improvement findings: hand it to a fixer subagent, which marks each finding it declines in the findings file; those go to the operator with the judgement findings. Give the operator those judgement findings now, each with its recommendation, and carry on without waiting (see Judgement calls);
    - the gate on the fix: a red goes back to the same fixer with its failing tail (SendMessage), then `review` again.
@@ -54,7 +55,8 @@ A decision only the operator can make: `drive-spec ask <spec> '<question>'`. It 
 
 | Key | Default | |
 |---|---|---|
-| `verify` | required | the verify gate, a shell command |
+| `verify` | required | the verify gate, a shell command: the full suite |
+| `sliceVerify` | `verify` | the slice gate, run on each slice: set it to a fast check to leave the full suite to the review |
 | `bootstrap` | none | run once in the spec worktree |
 | `baseBranch` | repo default | |
 | `maxReds` | 3 | reds in a row before the run halts |
