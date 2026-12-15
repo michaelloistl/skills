@@ -215,7 +215,7 @@ class DispatchCase(unittest.TestCase):
         if "pane" in fields:
             fields.setdefault("mux", self.mux)
         data = dict({"spec": n, "step": "build", "state": "running", "summary": "landed 0/2",
-                     "next": f"/drive-spec {n}", "updated_at": stamp()}, **fields)
+                     "next": f"drive-spec build {n}", "updated_at": stamp()}, **fields)
         d = self.status / "archive" if archived else self.status
         d.mkdir(exist_ok=True)
         (d / f"spec-{n}.json").write_text(json.dumps(data))
@@ -268,8 +268,8 @@ class Status(DispatchCase):
         self.assertEqual(self.ok("status"), ["NEEDS YOU", " 10 ASK question waiting in spec-10: dispatch open 10"])
 
     def test_a_halt_relays_why_and_resume(self):
-        self.spec(state="halted", summary="export test red.", next="/review-fix-pr 101")
-        self.assertEqual(self.ok("status"), ["NEEDS YOU", " 10 HALT export test red. → /review-fix-pr 101"])
+        self.spec(state="halted", summary="export test red.", next="drive-spec build 10")
+        self.assertEqual(self.ok("status"), ["NEEDS YOU", " 10 HALT export test red. → /drive-spec 10"])
 
     def test_a_quiet_running_spec_stalls(self):
         self.spec(updated_at=stamp(20), pane="p1")
@@ -484,17 +484,13 @@ class Launch(DispatchCase):
         self.assertEqual(self.ok("launch", "10"), ["10 already running in a Claude session with no pane"])
         self.assertEqual(self.calls(), [])
 
-    def test_resumes_an_idle_pane_with_the_runs_next_command(self):
-        self.spec(state="halted", summary="red.", next="/review-fix-pr 101", pane="p1")
-        self.pane()
-        self.assertEqual(self.ok("launch", "10"), ["10 resumed in p1 with /review-fix-pr 101"])
-        self.assertEqual(self.calls(), self.prompted("p1", "/review-fix-pr 101"))
-
-    def test_resumes_an_interrupted_idle_pane_with_drive_spec(self):
-        self.spec(next="/review-fix-pr 101", pane="p1")
-        self.pane()
-        self.assertEqual(self.ok("launch", "10"), ["10 resumed in p1 with /drive-spec 10"])
-        self.assertEqual(self.calls(), self.prompted("p1", "/drive-spec 10"))
+    def test_resumes_a_halted_or_interrupted_idle_pane_with_drive_spec(self):
+        for state in ("halted", "running"):
+            with self.subTest(state):
+                self.spec(state=state, summary="red.", next="drive-spec build 10", pane="p1")
+                self.pane()
+                self.assertEqual(self.ok("launch", "10"), ["10 resumed in p1 with /drive-spec 10"])
+        self.assertEqual(self.calls(), self.prompted("p1", "/drive-spec 10") * 2)
 
     def test_leaves_a_spec_waiting_on_its_question(self):
         self.spec(state="waiting", question="keep CSV?", question_blocking=True, pane="p1")
