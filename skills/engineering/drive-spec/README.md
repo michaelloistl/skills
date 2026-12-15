@@ -6,7 +6,7 @@ Builds a spec issue's slices one at a time on one spec branch, then reviews, QAs
 
 | Command | Does |
 |---|---|
-| `plan <spec> [--json] [--max-age S]` | slices in build order, each `closed`, `hitl` (labelled `ready-for-hitl` or `ready-for-human`: never built, never blocks the run), `waiting` on an open issue the run will not close, or `todo`; exit 2 refuses the spec; `--max-age` reuses the last plan read when younger than S seconds |
+| `plan <spec> [--json] [--max-age S]` | slices in build order, each `closed`, `hitl` (labelled `ready-for-hitl` or `ready-for-human`: never built; a slice that needs it waits), `waiting` on an open issue the run will not close, which halts the build once nothing else is ready, or `todo`; exit 2 refuses the spec; `--max-age` reuses the last plan read when younger than S seconds |
 | `build <spec> [--base B]` | opens the spec worktree, then per slice: implementer agent, report check, gate, push, close; exit 3 halts |
 | `verify <spec>` | the gate on the spec worktree's HEAD |
 | `verify <name> <worktree> --gate G` | any gate on any worktree, as `/review-fix-pr` runs it |
@@ -18,7 +18,7 @@ Builds a spec issue's slices one at a time on one spec branch, then reviews, QAs
 
 Where it keeps things, under `$(git rev-parse --git-common-dir)/drive-spec/`:
 
-- `status/spec-<n>.json`: the run's step, state, summary and next command, which dispatch and the Rex views read. Also `question` with `question_blocking: true` while `ask` waits; `slice`, the slice in progress (its start, agent, resumes; `halted` once it halts); and `agents`, its agent keyed by slice number (`role`, `pid`, `log`, `started_at`), gone once it lands or halts.
+- `status/spec-<n>.json`: the run's step, state, summary and next command. Dispatch and the Rex views read this file. Also `question` with `question_blocking: true` while `ask` waits; `slice`, the slice in progress (its start, agent, resumes); `halted`, each halted slice's start, kept until it is resumed; and `agents`, its agent keyed by slice number (`role`, `pid`, `log`, `started_at`), gone once it lands or halts.
 - `spec-<n>/`: briefs, agent logs, `landed.json` (each slice's commits, deviations, unverified), `review.json` (done for `done_head`), `plan.json` (the last plan read), and `lock`, held by the one `build`, `review` or `verify` running on the spec.
 - `<name>/verdicts/`: one gate verdict per commit, never rerun, and the count of reds in a row, reset when a halted run is resumed.
 

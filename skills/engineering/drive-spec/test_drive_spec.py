@@ -366,6 +366,8 @@ elif mode == "always-red":
     text = report()
 elif mode == "stuck":
     text = report(done=False, summary="the export needs a decision")
+elif mode == "no-commit":
+    text = report()
 elif mode == "noreport":
     if not session:
         commit(f"slice-{m}.txt")
@@ -537,16 +539,35 @@ class Build(Cli):
         self.assertIn("agent:blocked", self.state["issues"]["11"]["labels"])
         self.assertEqual(self.ds("next", 10).stdout.strip(), "drive-spec build 10")
 
-    def test_a_halted_slice_given_a_blocker_waits_for_it(self):
+    def test_a_halted_slice_given_a_blocker_waits_for_it_and_keeps_its_own_commits(self):
+        self.config({"verify": GATE + " && sh gate.sh"})
+        (self.repo / "gate.sh").write_text("true\n")
+        self.git(self.repo, "add", "gate.sh")
+        self.git(self.repo, "commit", "-qm", "Add gate.sh")
+        self.git(self.repo, "push", "-q", "origin", "main")
         self.mode(11, "never-reports")
         self.assertEqual(self.ds("build", 10).returncode, 3)
         self.load()["issues"]["13"] = self.issue(13, "Add the model", "## Parent\n\n#10\n")
         self.state["issues"]["11"]["body"] += "\n## Blocked by\n\n#13\n"
         self.save()
-        self.mode(11, "touches-gate-silent")
+        self.mode(13, "touches-gate")
+        self.mode(11, "no-commit")
         r = self.ds("build", 10)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertLess(r.stdout.index("started #13"), r.stdout.index("started #11"))
+        landed = json.loads((self.notes / "landed.json").read_text())
+        self.assertEqual([(x["number"], [c.split(" ", 1)[1] for c in x["commits"]]) for x in landed],
+                         [(13, ["Add gate.sh"]), (11, ["Add slice-11.txt"]), (12, ["Add slice-12.txt"])])
+        self.assertEqual(self.spawns(11), ["start", "resume", "start"])
+
+    def test_a_halt_names_the_slices_set_aside_before_it(self):
+        self.state["issues"]["13"] = self.issue(13, "Add the docs", "## Parent\n\n#10\n")
+        self.save()
+        self.mode(11, "stuck")
+        self.mode(13, "never-reports")
+        self.assertEqual(self.ds("build", 10).returncode, 3)
+        for text in (self.comments(10)[-1], self.status()["summary"]):
+            self.assertIn("halted on #13: its agent gave no valid report", text)
+            self.assertIn("#11: its agent stopped: the export needs a decision", text)
 
     def test_a_slice_for_a_person_does_not_hold_the_run(self):
         self.state["issues"]["12"]["labels"] = ["ready-for-hitl"]

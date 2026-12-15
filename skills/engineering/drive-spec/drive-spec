@@ -282,6 +282,7 @@ class Run:
         self.notes = self.common / "drive-spec" / f"spec-{spec}"
         self.status_file = self.common / "drive-spec" / "status" / f"spec-{spec}.json"
         self.title = None
+        self.stuck = {}
 
     def heads(self, pattern="agent/*"):
         out = git(self.repo_dir, "ls-remote", "--heads", "origin", pattern)
@@ -855,14 +856,15 @@ class Stuck(Exception):
 
 
 def halt(run, why, m=None):
-    """Stop the run for the operator: the slice labelled blocked, a status comment on the spec, the status file. The
-    slice keeps its start, so a resumed build judges every commit since."""
+    """Stop the run for the operator: the slice labelled blocked, a status comment on the spec, the status file, each
+    naming the slices set aside too. The slice keeps its start, so a resumed build judges every commit since."""
     if m:
         add_label(run, m, BLOCKED)
+    why = "; ".join([*([why] if why else []), *(f"#{n}: {w}" for n, w in run.stuck.items())])
     first = f"drive-spec halted on #{m}: {why}" if m else f"drive-spec halted: {why}"
     comment(run, run.spec, f"{first}\n\nResume with `/drive-spec {run.spec}` once it is settled.")
-    rec = run.current().get("slice") or {}
-    kept = {"slice": dict(rec, halted=True)} if m and rec.get("number") == m else {}
+    st = run.current()
+    kept = {"slice": None, "halted": {**st.get("halted", {}), str(m): st["slice"]["start"]}} if m else {}
     run.status(state="halted", summary=first, next=f"drive-spec build {run.spec}", agents=None, **kept)
     print(first, flush=True)
     return HALTED
@@ -874,22 +876,32 @@ def track(run, rec):
                                                        "started_at": rec.get("started_at")}})
 
 
+def own_work(run, start):
+    """The slice's commits since `start`, and the deviations named by the slices that landed in between."""
+    commits = git(run.wt, "log", "--format=%h %s", f"{start}..HEAD").splitlines()
+    between = [x for x in run.notes_json("landed.json", []) if set(x["commits"]) & set(commits)]
+    theirs = {c for x in between for c in x["commits"]}
+    return [c for c in commits if c not in theirs], [d for x in between for d in x["deviations"]]
+
+
 def drive_slice(run, s, branch):
     """Build one slice in the spec worktree: implementer, report, gate, push, close. Returns 0 when it landed."""
     m = s["number"]
     brief = run.notes / f"brief-{m}.md"
     rec = dict(run.current().get("slice") or {})
     proc = None
-    if rec.get("number") != m or rec.get("halted"):
-        start = rec["start"] if rec.get("number") == m else git(run.wt, "rev-parse", "HEAD")
+    if rec.get("number") != m:
+        halted = run.current().get("halted", {})
+        start = halted.pop(str(m), None) or git(run.wt, "rev-parse", "HEAD")
         write_brief(run, brief.name, fill(HERE / "IMPLEMENTER.md", {
             "path": run.wt, "repo": run.repo, "m": m, "spec": run.spec, "start": start[:12]}))
         add_label(run, m, IN_PROGRESS)
         proc, log = launch(run, m, f"Read {brief} and follow it.")
         rec = {"number": m, "start": start, "pid": proc.pid, "log": str(log), "resumed": [], "limit_waits": 0,
                "started_at": now()}
-        run.status(step="build", state="running", summary=f"building #{m}", next=f"drive-spec build {run.spec}")
         track(run, rec)
+        run.status(step="build", state="running", summary=f"building #{m}", next=f"drive-spec build {run.spec}",
+                   halted=halted)
         print(f"started #{m}: {s['title']}; log {log}", flush=True)
     else:
         print(f"adopted #{m}: its agent {'still runs' if alive(rec['pid']) else 'has ended'}", flush=True)
@@ -936,8 +948,9 @@ def drive_slice(run, s, branch):
             if not resume("report", str(e)):
                 return halt(run, f"its agent gave no valid report: {e}; log {log}", m)
             continue
+        commits, declared = own_work(run, rec["start"])
         if not rep["done"]:
-            if git(run.wt, "rev-parse", "HEAD") == rec["start"] and not uncommitted(run.wt):
+            if not commits and not uncommitted(run.wt):
                 raise Stuck(f"its agent stopped: {rep['summary']}")
             return halt(run, f"its agent stopped: {rep['summary']}; log {log}", m)
         changed = uncommitted(run.wt)
@@ -948,9 +961,9 @@ def drive_slice(run, s, branch):
         head = git(run.wt, "rev-parse", "HEAD")
         if len(rep["sha"]) < 7 or not head.startswith(rep["sha"]):
             return halt(run, f"its report names {rep['sha'] or 'no SHA'}, but {run.wt} is at {head}", m)
-        if head == rec["start"]:
+        if not commits:
             raise Stuck("its agent reported done with no commit")
-        named = "\n".join(rep["deviations"])
+        named = "\n".join(rep["deviations"] + declared)
         undeclared = [g for g in guarded_changes(run.wt, run.gate(), rec["start"]) if g.split(" (")[0] not in named]
         if undeclared:
             if not resume("guarded", "; ".join(undeclared)):
@@ -967,15 +980,14 @@ def drive_slice(run, s, branch):
             if reds_in_a_row(run.common, f"spec-{run.spec}") >= run.max_reds() or not resume("red", line):
                 return halt(run, f"the gate stays red: {line}", m)
             continue
-        return land(run, s, rec, rep, branch, head)
+        return land(run, s, commits, rep, branch, head)
 
 
-def land(run, s, rec, rep, branch, head):
+def land(run, s, commits, rep, branch, head):
     """Push the slice's commits, open the draft spec PR on the first, then close the slice with what it did."""
     m = s["number"]
     git(run.wt, "push", "--quiet", "origin", branch)
     pr = ensure_spec_pr(run, branch)
-    commits = git(run.wt, "log", "--format=%h %s", f"{rec['start']}..{head}").splitlines()
     landed = run.notes_json("landed.json", [])
     landed.append({"number": m, "title": s["title"], "commits": commits, "summary": rep["summary"],
                    "deviations": rep["deviations"], "unverified": rep["unverified"]})
@@ -1010,7 +1022,6 @@ def cmd_build(spec, base):
     run.status(step="build", state="running", branch=branch, summary=f"spec worktree on {branch}",
                next=f"drive-spec build {spec}", question=None)
     print(f"worktree {run.wt} on {branch}", flush=True)
-    stuck = {}
     while True:
         plan = make_plan(run)
         if plan["refuse"]:
@@ -1021,18 +1032,17 @@ def cmd_build(spec, base):
             run.status(step="review", state="running", summary=landed_line(plan), next=f"drive-spec review {spec}")
             print(f"done: {landed_line(plan)}\nnext: drive-spec review {spec}")
             return 0
-        ready = [x for x in open_ if x["state"] == "todo" and set(x["blockers"]) <= closed and x["number"] not in stuck]
-        rec = run.current().get("slice") or {}
-        s = next((x for x in open_ if x["number"] == rec.get("number") and (x in ready or not rec.get("halted"))), None)
-        s = s or next(iter(ready), None)
+        ready = [x for x in open_ if x["state"] == "todo" and set(x["blockers"]) <= closed and x["number"] not in run.stuck]
+        st = run.current()
+        s = next((x for x in open_ if x["number"] == (st.get("slice") or {}).get("number")), None)
+        s = s or min(ready, key=lambda x: str(x["number"]) not in st.get("halted", {}), default=None)
         if not s:
-            return halt(run, "; ".join([f"#{m}: {why}" for m, why in stuck.items()] +
-                                       [f"#{x['number']} waits on {', '.join(f'#{b}' for b in x['waiting_on'])}"
-                                        for x in open_ if x["waiting_on"]]))
+            return halt(run, "; ".join(f"#{x['number']} waits on {', '.join(f'#{b}' for b in x['waiting_on'])}"
+                                       for x in open_ if x["waiting_on"]))
         try:
             code = drive_slice(run, s, branch)
         except Stuck as e:
-            stuck[s["number"]] = str(e)
+            run.stuck[s["number"]] = str(e)
             add_label(run, s["number"], BLOCKED)
             run.status(slice=None, agents=None)
             print(f"stuck #{s['number']}: {e}", flush=True)
