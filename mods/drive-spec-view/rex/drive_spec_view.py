@@ -514,8 +514,8 @@ def tail_argv(log, block):
 # ── timeline: an agent's stream-json log as timestamped events ──────────────
 
 def event_time(e):
-    """The local datetime of a log line's `written_at`, or None."""
-    stamp = e.get('written_at') if isinstance(e, dict) else None
+    """The local datetime of a log line: a stream-json line's `written_at`, a transcript line's `timestamp`, or None."""
+    stamp = e.get('written_at') or e.get('timestamp') if isinstance(e, dict) else None
     try:
         return datetime.fromisoformat(stamp.replace('Z', '+00:00')).astimezone() if stamp else None
     except ValueError:
@@ -579,7 +579,9 @@ class Timeline:
             if not isinstance(b, dict):
                 continue
             t = b.get('type')
-            if kind == 'assistant' and t == 'tool_use':
+            if kind == 'assistant' and t == 'tool_use' and b.get('name') == 'SubagentHandback':
+                out.append(('done', str((b.get('input') or {}).get('message') or '')))  # a subagent's final report
+            elif kind == 'assistant' and t == 'tool_use':
                 out.append(('tool', tool_summary(b.get('name') or '?', b.get('input'))))
             elif kind == 'assistant' and t == 'text' and b.get('text', '').strip():
                 out.append(('says', b['text'].strip()))
@@ -649,8 +651,6 @@ def follow_timeline(path, poll=1.0):
                 last = event_time(e) or (datetime.now().astimezone() if live else last)
                 for kind, text in timeline.events(e):
                     finished = kind in ('done', 'failed')
-                    if kind in ('start', 'resume'):
-                        finished = False
                     out += timeline_lines(last, kind, text, width, tty_out)
             if out and footer:
                 sys.stdout.write('\r\033[K')
@@ -1149,6 +1149,8 @@ PICK_HINTS = '↑↓ select · ⏎ show · esc follow · r refresh · q quit'
 
 
 class App:
+    TITLE = 'drive-spec'
+
     def __init__(self, block, session, repos):
         self.block, self.session, self.extra_repos = block, session, repos
         self.self_block = os.environ.get('REX_BLOCK')
@@ -1545,6 +1547,12 @@ class App:
                 if hit:
                     self.act(hit)
 
+    def render(self, model, width):
+        return render(model, width)
+
+    def hints(self, picking):
+        return PICK_HINTS if picking else RUN_HINTS
+
     def draw(self):
         try:  # the tty's own size: COLUMNS and LINES may be the size before the split
             cols, rows = os.get_terminal_size(sys.stdout.fileno())
@@ -1556,7 +1564,7 @@ class App:
             order = self.order()
             if m['picking'] and order and m['selected'] not in order:
                 m['selected'] = m['spec'] if m['spec'] in order else order[0]
-            self.lines, self.spans, self.head = render(m, cols)
+            self.lines, self.spans, self.head = self.render(m, cols)
             picking = m['picking']
         head = min(self.head, height - 1)
         rows_left = height - head
@@ -1571,7 +1579,7 @@ class App:
         view = self.lines[:head] + self.lines[head + self.scroll:head + self.scroll + rows_left]
         text, until = self.status_line
         if not text or time.time() > until:
-            text = PICK_HINTS if picking else RUN_HINTS
+            text = self.hints(picking)
         out = [f'\x1b[{i + 1};1H\x1b[2K' + (paint(view[i]) if i < len(view) else '') for i in range(height)]
         out.append(f'\x1b[{height + 1};1H\x1b[2K' + paint(fit([Seg(text, dim=True, flex=True)], cols)))
         sys.stdout.write(''.join(out))
@@ -1582,7 +1590,7 @@ class App:
         fd = sys.stdin.fileno()
         saved = termios.tcgetattr(fd)
         signal.signal(signal.SIGWINCH, lambda *_: self.wake())
-        sys.stdout.write('\x1b]0;drive-spec\x07\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J')
+        sys.stdout.write(f'\x1b]0;{self.TITLE}\x07\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J')
         tty.setcbreak(fd)
         threading.Thread(target=self.loop, daemon=True).start()
         try:

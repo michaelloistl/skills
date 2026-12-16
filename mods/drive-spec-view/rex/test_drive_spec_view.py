@@ -515,6 +515,12 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(self.events(result), [('done', '6m50s · $2.07 · 21.8k out — Added the total.')])
         self.assertEqual(self.events({'type': 'result', 'is_error': True})[0][0], 'failed')
 
+    def test_a_transcript_line_has_its_time_and_a_subagents_hand_back_ends_it(self):
+        e = {'type': 'assistant', 'timestamp': '2026-12-14T18:00:00Z', 'message': {'content': [
+            {'type': 'tool_use', 'name': 'SubagentHandback', 'input': {'message': 'All green.'}}]}}
+        self.assertEqual(v.event_time(e).timestamp(), v.parse_time('2026-12-14T18:00:00Z'))
+        self.assertEqual(v.Timeline().events(e), [('done', 'All green.')])
+
     def test_lines_carry_the_local_time_and_wrap_under_the_text(self):
         when = v.event_time({'written_at': '2026-12-14T17:15:55.381Z'})
         lines = v.timeline_lines(when, 'says', 'word ' * 40, 50, colour=False)
