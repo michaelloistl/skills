@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 const TICK_MS = 3_000
 const FRESH_MS = 10 * 60_000 // a title read is kept this long, so a retitled issue shows
-const RETRY_MS = 15_000 // doubles per failure, up to FRESH_MS: at startup Linear may not be connected yet
+const RETRY_MS = 2_000 // doubles per failure, up to FRESH_MS: at startup Linear is not connected yet
 // The Linear plugin's server, one added by hand, and the claude.ai connector.
 const LINEAR_SERVERS = ['plugin:linear:linear', 'linear', 'claude.ai Linear']
 
