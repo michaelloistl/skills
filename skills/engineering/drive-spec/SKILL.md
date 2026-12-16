@@ -35,7 +35,7 @@ Hand work to subagents through context pointers: the brief file the script wrote
    - a fixer brief, [`FIXER.md`](FIXER.md), when there are bug, rule or improvement findings: hand it to a fixer subagent, which marks each finding it declines in the findings file; those go to the operator with the judgement findings. Give the operator those judgement findings now, each with its recommendation, and carry on without waiting (see Judgement calls);
    - the gate on the fix: a red goes back to the same fixer with its failing tail (SendMessage), then `review` again.
 
-   One pass only. A review is done for the head it ended on: a commit after it, such as a slice added later, makes `review` run again.
+   One pass only. A review is done for the head it ended on: a commit after it, such as a slice added later, makes `review` print a reviewer brief for the new commits alone, keeping the findings still open.
 
 4. **QA.** `drive-spec qa <spec>` prints the QA subagent's prompt for `/qa-pr` on the spec PR; with `"qa": false` it points straight at step 5. A failed scenario halts the run: `drive-spec finish <spec> halted --why '<the failed scenarios>'`.
 
@@ -43,7 +43,7 @@ Hand work to subagents through context pointers: the brief file the script wrote
 
 ## Judgement calls
 
-When the operator accepts some, post the decision on the spec as a comment that opens `Operator decision.` Wait for `review done`, then, before committing anything, set each accepted finding's `kind` to `improvement` in the findings file, drop its `declined`, and run `drive-spec review <spec>`. It prints a fixer brief for them and gates the fix with no new review; QA and finish follow as usual. This works on a finished run too.
+When the operator accepts some, post the decision on the spec as a comment that opens `Operator decision.` Wait for `review done`, then, before committing anything, set each accepted finding's `kind` to `improvement` in the findings file, drop its `declined`, and run `drive-spec review <spec>`. It prints a fixer brief for them, gates the fix, then prints a reviewer brief for the fix alone; follow it to `review done`, then QA and finish as usual. This works on a finished run too.
 
 ## Questions
 

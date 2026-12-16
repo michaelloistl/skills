@@ -10,7 +10,7 @@ Builds a spec issue's slices one at a time on one spec branch, then reviews, QAs
 | `build <spec> [--base B]` | opens the spec worktree, then per slice: implementer agent, report check, slice gate (`sliceVerify`, else `verify`), push, close; exit 3 halts |
 | `verify <spec>` | the gate on the spec worktree's HEAD |
 | `verify <name> <worktree> --gate G` | any gate on any worktree, as `/review-fix-pr` runs it |
-| `review <spec>` | one review pass: base merged and gated, reviewer brief, fixer brief, gate on the fix |
+| `review <spec>` | one review pass: base merged and gated, reviewer brief, fixer brief, gate on the fix; after a done review, the same for the commits since it |
 | `qa <spec>` | the QA subagent's prompt for `/qa-pr` |
 | `ask <spec> <question>` | posts the question on the spec, sets the status `waiting` on it, and stops the run |
 | `finish <spec> done\|halted [--why]` | spec PR body and status comment; or a halt |

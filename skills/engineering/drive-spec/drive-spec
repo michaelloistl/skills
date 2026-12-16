@@ -1094,7 +1094,8 @@ def unfixed(findings):
 def cmd_review(spec):
     """One review pass: base merged in and the gate on it, a red going to a fixer, the reviewer brief, then the fixer brief for every
     finding but the judgement ones, then the gate on the fix. Judgement findings go to the spec PR for the operator; one
-    the operator accepts, marked `improvement` in the findings file, reopens the fix without a new review."""
+    the operator accepts, marked `improvement` in the findings file, reopens the fix. Commits after a done review, that
+    fix included, get a review of their own, which keeps the findings still open."""
     run = Run(spec)
     hold(run.common, f"spec-{spec}")
     settle(run)
@@ -1102,21 +1103,37 @@ def cmd_review(spec):
     open_ = [f"#{s['number']}" for s in to_build(plan)]
     if plan["refuse"] or open_:
         raise Failed(plan["refuse"] or f"slices still open: {', '.join(open_)}; run `drive-spec build {spec}`", REFUSE)
-    state = run.notes_json("review.json", {})
+    return review_pass(run, plan, run.notes_json("review.json", {}))
+
+
+def later_review(run, state, since, synced):
+    """The state that starts a review of the commits after `since` alone, carrying each finding not fixed yet; a full
+    review when `since` is no longer in the branch."""
+    if subprocess.run(["git", "-C", str(run.wt), "merge-base", "--is-ancestor", since, "HEAD"],
+                      capture_output=True).returncode:
+        return {"synced": synced}
+    return {"synced": synced, "since": since,
+            "carried": [x for x in findings_of(state["findings"]) if not x.get("fixed")]}
+
+
+def review_pass(run, plan, state):
+    spec = run.spec
     nxt = f"drive-spec review {spec}"
     if state.get("done") and state.get("done_head") == git(run.wt, "rev-parse", "HEAD"):
         if not unfixed(findings_of(state["findings"])):
             print(f"review done\nnext: drive-spec qa {spec}")
             return 0
-        state = {"synced": True, "head": state["done_head"], "findings": state["findings"]}
+        state = {"synced": True, "head": state["done_head"], "findings": state["findings"], "accepted": True}
         run.write_notes_json("review.json", state)
     if state.get("done"):
-        print(f"HEAD moved past the reviewed {state.get('done_head', '')[:12]}: reviewing again", flush=True)
-        state = {}
+        print(f"HEAD moved past the reviewed {state['done_head'][:12]}: reviewing the commits after it", flush=True)
+        state = later_review(run, state, state["done_head"], False)
+        run.write_notes_json("review.json", state)
     if not state.get("head"):
         if not state.get("synced"):
             sync_base(run, run.base())
-            run.write_notes_json("review.json", {"synced": True})
+            state["synced"] = True
+            run.write_notes_json("review.json", state)
         head = git(run.wt, "rev-parse", "HEAD")
         try:
             green, line = verify(run.common, f"spec-{spec}", run.wt, run.gate(), run.max_reds(), run.minutes())
@@ -1140,12 +1157,17 @@ def cmd_review(spec):
             slices = ", ".join(f"#{s['number']}" for s in plan["slices"] if s["state"] != "hitl")
             brief = write_brief(run, f"review/brief-{head[:12]}.md", fill(HERE.parent / "review-fix-pr" / "REVIEWER.md", {
                 "path": run.wt, "base": f"origin/{run.base()}", "head": head, "out": out,
-                "spec pointer": f"issue #{spec} and its slices {slices}, each read with `gh issue view <n> --comments`"}))
+                **({"since": state["since"]} if state.get("since") else {}),
+                "spec pointer": f"issue #{spec} and its slices {slices}, each read with `gh issue view <n> --comments`"},
+                keep=("SINCE",) if state.get("since") else ()))
             run.status(step="review", state="running", summary=f"reviewing {head[:12]}", next=nxt)
             print(f"next: a reviewer subagent on model `{model_of(run, 'reviewer')}` with the prompt "
                   f"`Read {brief} and follow it.`; then `{nxt}`")
             return 0
-        findings_of(out)
+        found = findings_of(out)
+        carried = [x for x in state.get("carried", []) if x not in found]
+        if carried:
+            out.write_text(json.dumps({"head": head, "findings": found + carried}, indent=2) + "\n")
         state = {"synced": True, "head": head, "findings": str(out)}
         run.write_notes_json("review.json", state)
     findings = findings_of(state["findings"])
@@ -1175,6 +1197,10 @@ def cmd_review(spec):
     for x in to_fix:
         x["fixed"] = True
     Path(state["findings"]).write_text(json.dumps({"head": state["head"], "findings": findings}, indent=2) + "\n")
+    if state.get("accepted") and head != state["head"]:
+        state = later_review(run, state, state["head"], True)
+        run.write_notes_json("review.json", state)
+        return review_pass(run, plan, state)
     state.update(done=True, done_head=git(run.wt, "rev-parse", "HEAD"), judgement=judgement)
     run.write_notes_json("review.json", state)
     run.status(step="qa-pr", state="running", next=f"drive-spec qa {spec}",

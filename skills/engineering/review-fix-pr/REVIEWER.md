@@ -5,7 +5,7 @@ The one reviewer brief: `/review-fix-pr` uses it for a PR or a branch, and drive
 ```markdown
 You are reviewing one change so its owner can judge it before reading it. Read-only: your only product is the findings file.
 
-Worktree: <path>, at <head>. The change: `git diff <base>...<head>`, its commits `git log --oneline <base>..<head>`, both run from `<path>`. Spec: <spec pointer: an issue to read with `gh issue view N --comments`, a file, or "none — judge the change on its own description">. Comments that open `Operator decision.` override the spec where they differ.<If PR: " Feedback already on PR #<n>: `gh api repos/<owner/name>/pulls/<n>/comments` and `.../reviews`; a point already raised there stays out.">
+Worktree: <path>, at <head>. The change: `git diff <base>...<head>`, its commits `git log --oneline <base>..<head>`, both run from `<path>`. Spec: <spec pointer: an issue to read with `gh issue view N --comments`, a file, or "none — judge the change on its own description">. Comments that open `Operator decision.` override the spec where they differ.<If PR: " Feedback already on PR #<n>: `gh api repos/<owner/name>/pulls/<n>/comments` and `.../reviews`; a point already raised there stays out."><If SINCE: " Everything up to <since> is reviewed already: review the commits after it, `git log <since>..<head> --not <base>`, and what they affect elsewhere. Read a merge among them with `git show --remerge-diff`: its conflict resolutions count. Leave out a problem those commits did not cause.">
 
 Run each git command on its own, from the worktree: no `git -C`, no chaining git with other commands.
 

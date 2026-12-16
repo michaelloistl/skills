@@ -726,6 +726,10 @@ class Review(Cli):
         out = self.notes / "review" / f"findings-{head[:12]}.json"
         out.write_text(json.dumps({"head": head, "findings": list(found)}))
 
+    def brief(self):
+        head = self.git(self.wt, "rev-parse", "HEAD")
+        return (self.notes / "review" / f"brief-{head[:12]}.md").read_text()
+
     def test_one_pass_fixes_bug_and_rule_findings_and_leaves_judgement_to_the_operator(self):
         r = self.ds("review", 10)
         self.assertIn("reviewer subagent on model `opus`", r.stdout)
@@ -765,10 +769,11 @@ class Review(Cli):
         r = self.ds("finish", 10, "done")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def test_a_judgement_the_operator_accepts_is_fixed_and_gated_with_no_new_review(self):
+    def test_a_judgement_the_operator_accepts_is_fixed_and_gated_and_the_fix_alone_reviewed(self):
         self.ds("review", 10)
         self.findings({"kind": "bug", "path": "slice-11.txt", "line": 1, "finding": "Wrong.", "fails": "x"},
-                      {"kind": "judgement", "path": "slice-12.txt", "line": 1, "finding": "Rename.", "recommend": "y"})
+                      {"kind": "judgement", "path": "slice-12.txt", "line": 1, "finding": "Rename.", "recommend": "y"},
+                      {"kind": "judgement", "path": "slice-12.txt", "line": 1, "finding": "Split.", "recommend": "z"})
         self.ds("review", 10)
         (self.wt / "slice-11.txt").write_text("fixed\n")
         self.git(self.wt, "commit", "-qam", "Fix the slice")
@@ -784,11 +789,23 @@ class Review(Cli):
         (self.wt / "slice-12.txt").write_text("renamed\n")
         self.git(self.wt, "commit", "-qam", "Rename")
         runs = self.gate_runs()
+        reviewed = self.git(self.wt, "rev-parse", "HEAD~1")
         r = self.ds("review", 10)
-        self.assertIn("review done: 1 finding(s) fixed, 0 judgement call(s) left", r.stdout)
-        self.assertEqual(self.gate_runs(), runs + 1)
+        self.assertIn("reviewer subagent", r.stdout)
+        self.assertNotIn("review done", r.stdout)
+        self.assertIn(f"Everything up to {reviewed} is reviewed already", self.brief())
+        self.assertEqual(self.ds("finish", 10, "done").returncode, 2)
+        self.findings({"kind": "bug", "path": "slice-12.txt", "line": 1, "finding": "Broke it.", "fails": "x"})
+        self.assertIn("fixer subagent", self.ds("review", 10).stdout)
+        (self.wt / "slice-12.txt").write_text("mended\n")
+        self.git(self.wt, "commit", "-qam", "Mend the rename")
+        r = self.ds("review", 10)
+        self.assertIn("review done: 1 finding(s) fixed, 1 judgement call(s) left", r.stdout)
+        self.assertEqual(self.gate_runs(), runs + 2)
         self.assertEqual(self.ds("finish", 10, "done").returncode, 0)
-        self.assertNotIn("Left from review", self.load()["pulls"][0]["body"])
+        body = self.load()["pulls"][0]["body"]
+        self.assertIn("Split. Recommend: z", body)
+        self.assertNotIn("Rename.", body)
 
     def test_the_spec_pr_lists_the_slices_left_to_a_person(self):
         self.load()["issues"]["13"] = dict(self.issue(13, "Pick the plan", "## Parent\n\n#10\n"), labels=["ready-for-hitl"])
@@ -825,13 +842,18 @@ class Review(Cli):
 
     def test_review_runs_again_once_head_moves_past_the_reviewed_head(self):
         self.ds("review", 10)
-        self.findings()
+        self.assertNotIn("is reviewed already", self.brief())
+        self.findings({"kind": "judgement", "path": "slice-12.txt", "line": 1, "finding": "Rename.", "recommend": "y"})
         self.assertIn("review done", self.ds("review", 10).stdout)
+        reviewed = self.git(self.wt, "rev-parse", "HEAD")
         (self.wt / "late.txt").write_text("x\n")
         self.git(self.wt, "add", "late.txt")
         self.git(self.wt, "commit", "-qm", "Add a late slice")
         self.assertEqual(self.ds("finish", 10, "done").returncode, 2)
         self.assertIn("reviewer subagent", self.ds("review", 10).stdout)
+        self.assertIn(f"Everything up to {reviewed} is reviewed already", self.brief())
+        self.findings()
+        self.assertIn("1 judgement call(s) left", self.ds("review", 10).stdout)
 
     def test_review_verifies_the_merged_head_before_the_reviewer(self):
         (self.repo / "RED").write_text("x\n")
