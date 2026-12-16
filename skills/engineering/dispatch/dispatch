@@ -216,13 +216,13 @@ def classify(n, data, pane, session, acked, archived=None):
         row.update(attention="ASK", question=data["question"],
                    detail=f"question waiting in {where(pane)}: dispatch open {n}")
     elif state == "halted":
-        row.update(attention="HALT", detail=f"{row['summary']} → {data.get('next')}")
+        row.update(attention="HALT", detail=f"{row['summary']} → /drive-spec {n}")
     elif state == "running" and not pane and not session:
         row.update(attention="GONE", detail=f"no session; last {row['step']}: {row['summary']}")
     elif state == "running" and not live and (row["age"] or 0) > STALL_SECONDS:
         row.update(attention="STALL", detail=f"quiet {short_age(row['age'])} at {row['step']}")
     elif state == "paused":
-        row.update(attention="PAUSE", detail=f"{row['summary']} → {data.get('next')}")
+        row.update(attention="PAUSE", detail=f"{row['summary']} → /drive-spec {n}")
     elif state == "done" and acked.get(n) != data.get("updated_at"):
         row.update(attention="PR", detail=row["pr_url"] or row["summary"])
     elif data.get("question") and not data.get("question_blocking"):
@@ -350,10 +350,9 @@ def cmd_launch(specs, dirs, force):
             continue
         try:
             if row.get("pane"):
-                # Its session sits idle in its own pane, after a halt or pause: resume it there, with the
-                # command the run left in `next`, rather than a second session in a new tab.
-                nxt = data.get("next") or ""
-                prompt = nxt if data.get("state") in ("halted", "paused") and nxt.startswith("/") else f"/drive-spec {spec}"
+                # Its session sits idle in its own pane, after a halt or pause: resume it there,
+                # rather than a second session in a new tab.
+                prompt = f"/drive-spec {spec}"
                 MUX.prompt(row["pane"], prompt)
                 was_queued = dequeue(spec, root)
                 print(f"{spec} resumed in {row['pane']} with {prompt}{' from the queue' if was_queued else ''}")

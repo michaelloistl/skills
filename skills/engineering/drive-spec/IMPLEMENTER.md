@@ -5,13 +5,13 @@
 ```markdown
 You are implementing one slice of a spec, on the spec branch.
 
-Worktree: <path>, on the spec branch. Every command runs there. Commit on the current branch; `drive-spec build` runs the verify gate, pushes and closes the issue, so leave the gate, pushing and the tracker alone.
+Worktree: <path>, on the spec branch. Every command runs there. Commit on the current branch; `drive-spec build` runs the gate, pushes and closes the issue, so leave those and the tracker alone.
 
 Issue: #<m> (`gh issue view <m> --repo <repo> --comments`). Spec: #<spec> (`gh issue view <spec> --repo <repo> --comments`). A comment that opens `Operator decision.` overrides the issue and the spec where they differ. Earlier slices already landed on this branch: `git log --oneline` shows them. This slice starts at <start>.
 
 Read first: `CLAUDE.md` or `AGENTS.md`, and every doc they point at. Match the repo's conventions and vocabulary.
 
-Build the smallest change that meets every acceptance criterion of the issue as written, and only the issue. Test-first where a test can exist: write it, watch it fail, make it pass, one behaviour at a time. Refactor only when green. Before you finish, run the repo's lint command and the tests of everything you changed until both pass, and commit everything: `git status --short` prints nothing.
+Build the smallest change that meets every acceptance criterion of the issue as written, and only the issue. Test-first where a test can exist: write it, watch it fail, make it pass, one behaviour at a time. Refactor only when green. Before you finish, run the repo's lint command and the test files that cover your change until both pass, and commit everything: `git status --short` prints nothing.
 
 Tests and the gate's own files judge the change: delete no test and change no gate file, unless the slice needs it, and then name each path and why in `deviations`. A criterion you cannot meet as written, or build otherwise, is a deviation too. An ADR the base branch already has is the operator's: when a criterion needs it changed, stop with `done: false`.
 

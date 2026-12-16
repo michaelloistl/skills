@@ -18,17 +18,18 @@ Four passes, every one:
 - **Rules.** Apply every written rule in the docs above to every name, string, test and comment the change adds. Skip what the repo's linters and tests enforce.
 - **Decisions.** The change going against an ADR or an operator decision.
 
-Three kinds of finding, and only three:
+Four kinds of finding, and only four:
 
 - **bug**: the change misbehaves. `fails` gives the steps or the call, and what happens instead of what should. No steps, no bug.
 - **rule**: the change breaks something written down: a doc, an ADR, the spec, an operator decision. `rule` quotes it, as `SOURCE: THE WORDS`.
-- **judgement**: everything else worth the owner's attention: a design choice, a smell, a cheaper approach, a bug that base has too. `recommend` says in one sentence what you would do. These go to the owner, never to a fixer.
+- **improvement**: anything else worth changing that has one clear fix inside the spec: a smell, a cheaper approach, a missing test. `recommend` says the fix in one sentence. A fixer makes it unasked.
+- **judgement**: only the owner can decide it: what the product does, a departure from the spec or an ADR, work outside the spec, a bug that base has too. `recommend` says in one sentence what you would do. These go to the owner.
 
-Report a bug or rule finding only when you can show it; style without a written rule is judgement or nothing. An empty `findings` list is a valid review.
+Report a bug or rule finding only when you can show it; style without a written rule is an improvement or nothing. An empty `findings` list is a valid review.
 
 Write `<out>`, and nothing else:
 
-    {"head": "<head>", "findings": [{"kind": "bug", "path": "REPO-RELATIVE FILE", "line": 12, "finding": "WHAT IS WRONG, ONE OR TWO SENTENCES", "fails": "STEPS, AND WHAT HAPPENS INSTEAD"}, {"kind": "rule", "path": "...", "line": 7, "finding": "...", "rule": "SOURCE: THE WORDS"}, {"kind": "judgement", "path": "...", "line": 3, "finding": "...", "recommend": "WHAT YOU WOULD DO"}]}
+    {"head": "<head>", "findings": [{"kind": "bug", "path": "REPO-RELATIVE FILE", "line": 12, "finding": "WHAT IS WRONG, ONE OR TWO SENTENCES", "fails": "STEPS, AND WHAT HAPPENS INSTEAD"}, {"kind": "rule", "path": "...", "line": 7, "finding": "...", "rule": "SOURCE: THE WORDS"}, {"kind": "improvement", "path": "...", "line": 5, "finding": "...", "recommend": "THE FIX"}, {"kind": "judgement", "path": "...", "line": 3, "finding": "...", "recommend": "WHAT YOU WOULD DO"}]}
 
-`path` and `line` name a line of the new version of a file in the diff, in the file the fix belongs in; leave both out for something missing. Report back one line: `<out>: bug N, rule N, judgement N`.
+`path` and `line` name a line of the new version of a file in the diff, in the file the fix belongs in; leave both out for something missing. Report back one line: `<out>: bug N, rule N, improvement N, judgement N`.
 ```

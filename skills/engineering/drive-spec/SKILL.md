@@ -27,18 +27,23 @@ Hand work to subagents through context pointers: the brief file the script wrote
 
 1. **Resume or plan.** Run `drive-spec next <spec>` and run what it prints. A spec with no run yet gets `drive-spec plan <spec>`: exit 2 refuses the spec, so report its reason and stop; exit 0 goes on to step 2.
 
-2. **Build.** `drive-spec build <spec> [--base <branch>]`, in the background. It opens the spec worktree, then takes each ready slice in order: it launches an implementer agent on [`IMPLEMENTER.md`](IMPLEMENTER.md) in the spec worktree, checks its report and its commits, runs the verify gate, and sends a red back to the same agent until `maxReds` reds in a row; a red answered with no new commit halts at once. On green it pushes, opens the draft spec PR on the first slice, and closes the slice with a comment naming its commits. A change that deletes a test or edits a gate file must name it as a deviation. A halted slice resumes with a fresh agent that keeps the slice's start, so every commit since is judged and listed; resuming a halted run starts its count of reds afresh. Done when it exits 0 with `next: drive-spec review`.
+2. **Build.** `drive-spec build <spec> [--base <branch>]`, in the background. It opens the spec worktree, then takes each ready slice in order, leaving those labelled `ready-for-hitl` or `ready-for-human` to a person: it launches an implementer agent on [`IMPLEMENTER.md`](IMPLEMENTER.md) in the spec worktree, checks its report and its commits, runs the slice gate, and sends a red back to the same agent until `maxReds` reds in a row; a red answered with no new commit halts at once. On green it pushes, opens the draft spec PR on the first slice, and closes the slice with a comment naming its commits. A change that deletes a test or edits a gate file must name it as a deviation. A slice its agent stops on before committing anything is set aside while the slices that do not need it are built; the run then halts naming it, as it does for a slice that waits on a person's, and when every slice is a person's. A halted slice resumes once its blockers are closed, with a fresh agent that keeps the slice's start, so every commit it made since is judged and listed; resuming a halted run starts its count of reds afresh. Done when it exits 0 with `next: drive-spec review`.
 
-3. **Review.** Run `drive-spec review <spec>` and do what it prints until it prints `review done`. It merges base into the spec branch and runs the gate on the merged head (red halts the run), then prints, in turn:
+3. **Review.** Run `drive-spec review <spec>` and do what it prints until it prints `review done`. It merges base into the spec branch and runs the verify gate on the merged head, then prints, in turn:
+   - a fixer brief for a red gate, until it is green or `maxReds` halts the run: hand it to a fixer subagent, then `review` again;
    - a reviewer brief, from [`../review-fix-pr/REVIEWER.md`](../review-fix-pr/REVIEWER.md): hand it to a reviewer subagent, which writes the findings file;
-   - a fixer brief, [`FIXER.md`](FIXER.md), when there are bug or rule findings: hand it to a fixer subagent, which marks each finding it declines in the findings file; those go to the operator with the judgement findings. When it declines every finding, `drive-spec review <spec> --none-fixed` does the same without the marks;
+   - a fixer brief, [`FIXER.md`](FIXER.md), when there are bug, rule or improvement findings: hand it to a fixer subagent, which marks each finding it declines in the findings file; those go to the operator with the judgement findings. Give the operator those judgement findings now, each with its recommendation, and carry on without waiting (see Judgement calls);
    - the gate on the fix: a red goes back to the same fixer with its failing tail (SendMessage), then `review` again.
 
-   One pass only: judgement findings go to the spec PR for the operator, never to a fixer. A review is done for the head it ended on: a commit after it, such as a slice added later, makes `review` run again.
+   One pass only. A review is done for the head it ended on: a commit after it, such as a slice added later, makes `review` run again.
 
 4. **QA.** `drive-spec qa <spec>` prints the QA subagent's prompt for `/qa-pr` on the spec PR; with `"qa": false` it points straight at step 5. A failed scenario halts the run: `drive-spec finish <spec> halted --why '<the failed scenarios>'`.
 
-5. **Finish.** `drive-spec finish <spec> done`. It refuses until every slice is closed, the review is done, the pushed head has a green gate verdict, and QA passed on it. It writes the spec PR body (`Refs #<spec>`, slices, verification, deviations, unverified, left from review), posts the status comment, and removes the spec worktree. Your last message opens with what it printed.
+5. **Finish.** `drive-spec finish <spec> done`. It refuses until every slice but those left to a person is closed, the review is done, the pushed head has a green gate verdict, and QA passed on it. It writes the spec PR body (`Refs #<spec>`, slices, those left to a person, verification, deviations, unverified, left from review) and posts the status comment. The spec worktree stays until the PR merges. Your last message opens with what it printed.
+
+## Judgement calls
+
+When the operator accepts some, post the decision on the spec as a comment that opens `Operator decision.` Wait for `review done`, then, before committing anything, set each accepted finding's `kind` to `improvement` in the findings file, drop its `declined`, and run `drive-spec review <spec>`. It prints a fixer brief for them and gates the fix with no new review; QA and finish follow as usual. This works on a finished run too.
 
 ## Questions
 
@@ -50,7 +55,8 @@ A decision only the operator can make: `drive-spec ask <spec> '<question>'`. It 
 
 | Key | Default | |
 |---|---|---|
-| `verify` | required | the verify gate, a shell command |
+| `verify` | required | the verify gate, a shell command: the full suite |
+| `sliceVerify` | `verify` | the slice gate, run on each slice: set it to a fast check to leave the full suite to the review |
 | `bootstrap` | none | run once in the spec worktree |
 | `baseBranch` | repo default | |
 | `maxReds` | 3 | reds in a row before the run halts |
