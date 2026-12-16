@@ -1,0 +1,5 @@
+{
+  "name": "issue-title",
+  "version": "0.1.0",
+  "description": "Title of the GitHub or Linear issue the session is named for, under the prompt"
+}
