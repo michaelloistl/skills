@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 
@@ -428,6 +429,12 @@ class AccountTest(unittest.TestCase):
 
 
 class NamedSpecTest(unittest.TestCase):
+    def test_a_refused_plan_is_read_for_its_reason(self):
+        refused = [sys.executable, '-c', 'print(\'{"refuse": "no slices"}\'); raise SystemExit(2)']
+        self.assertEqual(json.loads(v.run(refused, ok=(0, v.PLAN_REFUSED))), {'refuse': 'no slices'})
+        with self.assertRaises(RuntimeError):
+            v.run(refused)
+
     def test_the_followed_sessions_name_gives_its_spec(self):
         config = tempfile.mkdtemp()
         os.makedirs(os.path.join(config, 'sessions'))

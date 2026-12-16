@@ -1,7 +1,7 @@
 import type { CommandRunInput, UiPane } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { boardSlices, githubUrl, lastAction, loggedUsage, mergeUsage, pickRun, shown, usageOf } from './register'
+import { boardSlices, githubUrl, lastAction, loggedUsage, mergeUsage, namedSpec, pickRun, shown, usageOf } from './register'
 
 const CMD = (args: string): CommandRunInput => ({
   command: 'drive-spec-view',
@@ -269,6 +269,56 @@ test('with the pane closed the plan comes from plan.json alone; open, a tick rea
   expect(planned[0]).toEqual(['/home/.claude/skills/drive-spec/drive-spec', 'plan', '10', '--json', '--max-age', '60'])
 })
 
+for (const [label, plan, exitCode, summary] of [
+  ['its slices', PLAN, 0, /No run yet: \/drive-spec 30 starts one\./],
+  ['why it is refused', { title: 'Export history', refuse: '#30 has no slices' }, 2, /refuses it: #30 has no slices/],
+] as const) {
+  test(`a session named for a spec with no run yet shows it as not started, with ${label}`, async ($, on) => {
+    on('command.register', () => ({ value: { command: 'drive-spec-view' } }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+    on('ui.panes', () => ({ value: [{ id: 'drive-spec-view', title: 'drive-spec', isShown: true, isFocused: false, isPlaced: true }] }))
+    const landed: string[] = []
+    // Later than the other tests: the mod looks for its session's record at most every 10 seconds.
+    mock.clock(on, { now: NOW + 3_600_000 * (exitCode + 1) })
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('session.id', () => ({ value: 'sess-new' }))
+    on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home' : undefined }))
+    on('fs.exists', (_, e) => ({ value: e.path === STATUS || e.path === '/home/.claude/skills/drive-spec/drive-spec' }))
+    on('fs.list', (_, e) => ({
+      value: (e.path === '/home/.claude/sessions' ? ['7.json', '8.json'] : e.path === STATUS ? ['spec-10.json'] : [])
+        .map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: NOW, isLink: false })),
+    }))
+    const files: Record<string, string> = {
+      ...FILES,
+      '/home/.claude/sessions/7.json': JSON.stringify({ sessionId: 'sess-1', name: 'spec-10' }),
+      '/home/.claude/sessions/8.json': JSON.stringify({ sessionId: 'sess-new', name: 'spec-30' }),
+    }
+    on('fs.read', (_, e) => {
+      if (e.path.endsWith('/landed.jsonl')) landed.push(e.path)
+      const text = files[e.path]
+      if (text === undefined) throw new Error('ENOENT')
+      return { value: text }
+    })
+    on('process.run', (_, e) => {
+      const isGit = e.argv[0] === 'git'
+      return { value: { exitCode: isGit ? 0 : exitCode, stdout: isGit ? `${COMMON}\n` : JSON.stringify(plan), stderr: '',
+        isStdoutTruncated: false, isStderrTruncated: false } }
+    })
+
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    await $.command.run(CMD('follow'))
+    await until(() => landed.filter(p => p.includes('spec-30/')).length > 1)
+    await new Promise<void>(r => setTimeout(r, 20))
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await ui.find({ type: 'Text', text: /NOT STARTED/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /◎ session name/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: summary })).toBeTruthy()
+    if (exitCode === 0) expect(await ui.find({ type: 'Text', text: /Wire the route/ })).toBeTruthy()
+    await ui.unmount()
+  })
+}
+
 describe('which run', () => {
   const runs = new Map<number, Record<string, unknown>>([
     [10, { state: 'running', session_id: 'a' }],
@@ -279,6 +329,14 @@ describe('which run', () => {
     expect(pickRun(runs, 20, 'a')).toEqual({ spec: 20, why: 'pinned' })
     expect(pickRun(runs, 0, 'b')).toEqual({ spec: 20, why: 'this session' })
     expect(pickRun(runs, 0, 'c')).toEqual({ spec: 10, why: 'only active run' })
+  })
+
+  test('the spec the session is named for beats its finished run of another spec, not a live one', () => {
+    expect(pickRun(runs, 0, 'c', 30)).toEqual({ spec: 30, why: 'session name' })
+    expect(pickRun(runs, 0, 'b', 30)).toEqual({ spec: 30, why: 'session name' })
+    expect(pickRun(runs, 0, 'b', 20)).toEqual({ spec: 20, why: 'this session' })
+    expect(pickRun(runs, 0, 'a', 30)).toEqual({ spec: 10, why: 'this session' })
+    expect(['spec-30', 'drive-spec-7', 'review spec-7', undefined].map(namedSpec)).toEqual([30, 7, undefined, undefined])
   })
 
   test('with two active runs and none of this session, none is picked', () => {

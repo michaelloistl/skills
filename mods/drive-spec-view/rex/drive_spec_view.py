@@ -32,6 +32,7 @@ FOLLOW_S = 5
 DISPATCH_S = 10
 PLAN_S = 60
 PLAN_RETRY_S = 10 * 60  # after a failed plan, such as GitHub's rate limit
+PLAN_REFUSED = 2  # `plan`'s exit code for a spec it refuses; the plan it prints says why
 PLAN_TIMEOUT_S = 5 * 60  # a plan with no issue cache lists every issue in the repo: over a minute in a large one
 STALE_AGENT_S = 5 * 60
 STALE_RUN_S = 10 * 60
@@ -345,14 +346,14 @@ def find_skill(name):
     return None
 
 
-def run(argv, cwd=None, timeout=60):
+def run(argv, cwd=None, timeout=60, ok=(0,)):
     try:
         r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as err:
         raise RuntimeError(f'{os.path.basename(argv[1] if len(argv) > 1 else argv[0])} timed out after {timeout}s') from err
     except OSError as err:
         raise RuntimeError(f'{argv[0]}: {err}') from err
-    if r.returncode != 0:
+    if r.returncode not in ok:
         lines = (r.stderr or r.stdout).strip().splitlines()
         raise RuntimeError(lines[0] if lines else f'{os.path.basename(argv[0])} exited {r.returncode}')
     return r.stdout
@@ -1255,7 +1256,7 @@ class App:
             try:
                 shared = [] if forced else ['--max-age', str(PLAN_S)]
                 plan = json.loads(run([sys.executable, script, 'plan', str(spec), '--json', *shared],
-                                      cwd=repo_root(common), timeout=PLAN_TIMEOUT_S))
+                                      cwd=repo_root(common), timeout=PLAN_TIMEOUT_S, ok=(0, PLAN_REFUSED)))
             except (RuntimeError, ValueError) as err:
                 error = f'plan: {err}'
             with self.lock:

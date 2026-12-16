@@ -15,6 +15,9 @@ const LOG_TAIL = 200_000
 export const STEPS = ['resolve', 'guard', 'worktree', 'preview', 'explore', 'build', 'review', 'confirm', 'cleanup',
   'review-pr', 'qa-pr']
 const ACTIVE = ['running', 'waiting']
+const UNSTARTED = 'not started' // the spec this session is named for, before its run writes a status file
+const PLAN_REFUSED = 2 // `plan`'s exit code for a spec it refuses; the plan it prints says why
+const SESSION_SCAN_MS = 10_000
 
 const EMPTY: Model = { repoUrl: '', runs: [] }
 // Change a tag when its value's fields change: it declines what an earlier version stored.
@@ -30,7 +33,7 @@ const autoOpened = atom({ plugin: 'drive-spec-view', key: 'autoOpened' } as cons
 type Json = Record<string, unknown>
 type Status = Json & { agents?: Record<string, Json> }
 type PlanSlice = { number: number; title?: string; state?: string; blockers?: number[]; labels?: string[]; pr?: number | null }
-type Plan = { title?: string; slices?: PlanSlice[] }
+type Plan = { title?: string; refuse?: string | null; slices?: PlanSlice[] }
 
 const str = (v: unknown) => (typeof v === 'string' ? v : '')
 
@@ -136,10 +139,21 @@ export function boardSlices(plan: Plan | undefined, agents: Map<number, AgentVie
   return out
 }
 
-/** The run to show, and why: the one picked, the one this session drives, or the repo's only active run. */
-export function pickRun(runs: Map<number, Status>, pin: number, sessionId: string): { spec?: number; why: string } {
+/** The spec a session name gives: `spec-<n>` or `drive-spec-<n>`. */
+export function namedSpec(name: unknown): number | undefined {
+  const m = /^(?:drive-)?spec-(\d+)$/.exec(str(name).trim())
+  return m ? Number(m[1]) : undefined
+}
+
+/** The run to show, and why: the one picked, the one this session drives, the spec it is named for, or the repo's
+ * only active run. A session named for a spec it has not driven yet is about to: that outranks its finished run. */
+export function pickRun(runs: Map<number, Status>, pin: number, sessionId: string, named?: number): { spec?: number; why: string } {
   if (pin && runs.has(pin)) return { spec: pin, why: 'pinned' }
-  for (const [n, r] of runs) if (sessionId && r.session_id === sessionId) return { spec: n, why: 'this session' }
+  const own = [...runs].filter(([, r]) => sessionId && r.session_id === sessionId)
+  if (own[0] && (named === undefined || own.some(([n, r]) => n === named || ACTIVE.includes(str(r.state))))) {
+    return { spec: own[0][0], why: 'this session' }
+  }
+  if (named !== undefined) return { spec: named, why: 'session name' }
   const active = [...runs].filter(([, r]) => ACTIVE.includes(str(r.state)))
   if (active.length === 1) return { spec: active[0]![0], why: 'only active run' }
   return { why: '' }
@@ -184,6 +198,44 @@ async function findScript($: EngineInterface): Promise<string | undefined> {
     if (await $.fs.exists(path)) return (script = path)
   }
   return undefined
+}
+
+let sessionFile: string | undefined
+let sessionScanAt: number | undefined
+
+/** The spec this session is named for, from its record in `<config>/sessions/`, which the API does not give. The
+ * record is looked for at most every 10 seconds, then read alone. */
+async function ownNamedSpec($: EngineInterface, id: string, nowMs: number): Promise<number | undefined> {
+  const record = async (path: string): Promise<Json | undefined> => {
+    try {
+      const j = JSON.parse((await readText($, path)) ?? '') as Json | null
+      return id && j?.sessionId === id ? j : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const known = sessionFile ? await record(sessionFile) : undefined
+  if (known) return namedSpec(known.name)
+  if (sessionScanAt !== undefined && nowMs - sessionScanAt < SESSION_SCAN_MS) return undefined
+  sessionScanAt = nowMs
+  sessionFile = undefined
+  const dir = `${await configDir($)}/sessions`
+  try {
+    for (const { name } of await $.fs.list(dir)) {
+      if (!/^\d+\.json$/.test(name)) continue
+      const found = await record(`${dir}/${name}`)
+      if (!found) continue
+      sessionFile = `${dir}/${name}`
+      return namedSpec(found.name)
+    }
+  } catch {
+    // No sessions folder: the session has no name to read.
+  }
+  return undefined
+}
+
+async function configDir($: EngineInterface): Promise<string> {
+  return (await $.env.get('CLAUDE_CONFIG_DIR')) || `${(await $.env.get('HOME')) ?? ''}/.claude`
 }
 
 async function statusFiles($: EngineInterface, common: string): Promise<Map<number, Status>> {
@@ -267,7 +319,7 @@ async function planOf($: EngineInterface, spec: number, common: string, nowMs: n
   const r = await $.process.run([path, 'plan', String(spec), '--json', ...args],
     { cwd: common.replace(/\/\.git$/, ''), timeoutMs: 5 * 60_000 })
   try {
-    if (r.exitCode !== 0) throw new Error()
+    if (r.exitCode !== 0 && r.exitCode !== PLAN_REFUSED) throw new Error()
     const plan = JSON.parse(r.stdout) as Plan
     plans.set(spec, { plan, at: nowMs, failed: false })
     return plan
@@ -400,8 +452,7 @@ async function logUsages($: EngineInterface, common: string, now: number): Promi
 /** This session's account's limits: its config folder's `rate-limits.json` (`$CLAUDE_CONFIG_DIR`, else `~/.claude`),
  * merged with the latest readings in the repo's agent logs. */
 async function readUsage($: EngineInterface, common: string, now: number): Promise<Usage | undefined> {
-  const config = (await $.env.get('CLAUDE_CONFIG_DIR')) || `${(await $.env.get('HOME')) ?? ''}/.claude`
-  const text = await readText($, `${config}/rate-limits.json`)
+  const text = await readText($, `${await configDir($)}/rate-limits.json`)
   let file: unknown
   try {
     file = text ? JSON.parse(text) : undefined
@@ -444,9 +495,11 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
     const now = nowMs / 1000
     const [runs, usage] = await Promise.all([statusFiles($, common), readUsage($, common, now)])
     const limits = usage ? { usage } : {}
-    const { spec, why } = pickRun(runs, await read($, pinned), await $.session.id())
-    const status = spec !== undefined ? runs.get(spec) : undefined
-    const repoUrl = githubUrl(str([...runs.values()][0]?.repo))
+    const id = await $.session.id()
+    const { spec, why } = pickRun(runs, await read($, pinned), id, await ownNamedSpec($, id, nowMs))
+    const isUnstarted = spec !== undefined && why === 'session name' && !runs.has(spec)
+    const status: Status | undefined = isUnstarted ? { state: UNSTARTED } : spec !== undefined ? runs.get(spec) : undefined
+    const repoUrl = githubUrl(str([...runs.values()][0]?.repo)) || (isUnstarted ? githubUrl(await remoteOf($)) : '')
     if (spec === undefined || !status) {
       await setModel($, { repoUrl, runs: runRows(runs), ...limits })
       return
@@ -459,8 +512,10 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
     const updated = parseTime(status.updated_at)
     const run: Run = {
       spec, why,
-      state: str(status.state) || '?', step: str(status.step) || '?',
-      summary: str(status.summary), next: str(status.next), question: str(status.question),
+      state: str(status.state) || '?', step: isUnstarted ? '' : str(status.step) || '?',
+      summary: !isUnstarted ? str(status.summary)
+        : plan?.refuse ? `drive-spec refuses it: ${plan.refuse}` : `No run yet: /drive-spec ${spec} starts one.`,
+      next: str(status.next), question: str(status.question),
       isBlocking: status.question_blocking !== false && status.state === 'waiting',
       base: str(status.base), branch: str(status.branch), prUrl: str(status.pr_url),
       ...(updated !== undefined ? { age: shown(now - updated) } : {}),
@@ -476,6 +531,14 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
     }
   } catch (err) {
     await update($, model, m => ({ ...m, error: err instanceof Error ? err.message : String(err) }))
+  }
+}
+
+async function remoteOf($: EngineInterface): Promise<string> {
+  try {
+    return (await $.session.repo())?.remote ?? ''
+  } catch {
+    return ''
   }
 }
 
@@ -656,7 +719,7 @@ export const register: Register = on => {
         <Box flexDirection="column" marginTop={1} borderStyle="round" borderColor={color} paddingX={1}>
           <Box flexDirection="row" gap={1}>
             {chip(run.state.toUpperCase(), color)}
-            <Text bold wrap="truncate-end">{i >= 0 ? `step ${i + 1} of ${STEPS.length} · ${run.step}` : `step ${run.step}`}</Text>
+            <Text bold wrap="truncate-end">{i >= 0 ? `step ${i + 1} of ${STEPS.length} · ${run.step}` : run.step && `step ${run.step}`}</Text>
             {run.age !== undefined && (
               <Box flexShrink={0}><Text color={stalled ? 'error' : 'subtle'} bold={stalled}>{`updated ${ago(run.age)} ago`}</Text></Box>
             )}

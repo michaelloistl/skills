@@ -22,7 +22,7 @@ export type SliceView = {
 export type RunRow = { spec: number; state: string; step: string; summary: string }
 export type Run = {
   spec: number
-  /** Why this run is the one shown: `pinned`, `this session`, `only active run`. */
+  /** Why this run is the one shown: `pinned`, `this session`, `session name`, `only active run`. */
   why: string
   state: string
   step: string
