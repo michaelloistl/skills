@@ -17,6 +17,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from machine_memory import read_memory
+
 REF = re.compile(r"#(\d+)\b")
 HEADING = re.compile(r"^#{1,2}\s+(.*?)\s*#*\s*$")
 BLOCKER_REF = re.compile(r"(?:([\w.-]+/[\w.-]+))?#(\d+)\b")
@@ -29,6 +32,10 @@ REFUSE, HALTED, RED = 2, 3, 4
 MAX_REDS = 3
 VERIFY_TIMEOUT_MINUTES = 60
 POLL_SECONDS = float(os.environ.get("DRIVE_SPEC_POLL_SECONDS", 3))
+MEMORY_POLL_SECONDS = 30
+MEMORY_WAIT_MINUTES = float(os.environ.get("DRIVE_SPEC_MEMORY_WAIT_MINUTES", 30))
+MAX_MEMORY = float(os.environ.get("DRIVE_SPEC_MAX_MEMORY", 5))
+MAX_SWAP_GB = float(os.environ["DRIVE_SPEC_MAX_SWAP_GB"]) if os.environ.get("DRIVE_SPEC_MAX_SWAP_GB") else None
 TEST_PATH = re.compile(r"(^|/)(tests?|spec|__tests__)/|(^|/)test_[^/]*$|_test\.[^/]+$|\.(test|spec)\.[^/]+$")
 RUNNER_FILES = {"yarn": "package.json", "npm": "package.json", "pnpm": "package.json", "bun": "package.json",
                 "make": "Makefile", "rake": "Rakefile", "just": "justfile"}
@@ -1013,6 +1020,26 @@ def land(run, s, commits, rep, branch, head):
     return 0
 
 
+def wait_for_memory(run, m):
+    """Hold slice `m` while the machine is short of memory, since a build killed mid-slice leaves its work uncommitted.
+    Returns the shortage when it outlasts the wait, else None."""
+    deadline = time.monotonic() + MEMORY_WAIT_MINUTES * 60
+    waited = False
+    while True:
+        shortage = read_memory(MAX_MEMORY, MAX_SWAP_GB)[1]
+        if not shortage:
+            if waited:
+                print(f"memory is back: going on with #{m}", flush=True)
+            return None
+        if time.monotonic() >= deadline:
+            return shortage
+        if not waited:
+            print(f"waiting for memory before #{m}: {shortage}", flush=True)
+        waited = True
+        run.status(summary=f"waiting for memory before #{m}: {shortage}")
+        time.sleep(MEMORY_POLL_SECONDS)
+
+
 def cmd_build(spec, base):
     run = Run(spec)
     hold(run.common, f"spec-{spec}")
@@ -1049,6 +1076,11 @@ def cmd_build(spec, base):
         if not s:
             return halt(run, "; ".join(f"#{x['number']} waits on {', '.join(f'#{b}' for b in x['waiting_on'])}"
                                        for x in open_ if x["waiting_on"]))
+        in_flight = st.get("slice") or {}
+        if not (in_flight.get("number") == s["number"] and alive(in_flight["pid"])):
+            shortage = wait_for_memory(run, s["number"])
+            if shortage:
+                return halt(run, f"no memory to build #{s['number']} after {MEMORY_WAIT_MINUTES:g} minutes: {shortage}")
         try:
             code = drive_slice(run, s, branch)
         except Stuck as e:

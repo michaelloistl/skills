@@ -130,6 +130,18 @@ except OSError:
 '''
 
 
+FAKE_SYSCTL = r'''
+import os, sys
+calm = {"kern.memorystatus_vm_pressure_level": "1", "vm.swapusage": "total = 0.00M  used = 0.00M  free = 0.00M",
+        "hw.memsize": "34359738368"}
+name = sys.argv[-1]
+if name in calm:
+    print(calm[name])
+else:
+    os.execv("/usr/sbin/sysctl", ["sysctl", *sys.argv[1:]])
+'''
+
+
 def stamp(minutes_ago=0):
     return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -144,7 +156,7 @@ class DispatchCase(unittest.TestCase):
         self.repo.mkdir()
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        for name, body in (("herdr", FAKE_HERDR), ("rex", FAKE_REX), ("claude", FAKE_CLAUDE)):
+        for name, body in (("herdr", FAKE_HERDR), ("rex", FAKE_REX), ("claude", FAKE_CLAUDE), ("sysctl", FAKE_SYSCTL)):
             (bin_dir / name).write_text(f"#!{sys.executable}\n{body}")
             (bin_dir / name).chmod(0o755)
         env = {k: v for k, v in os.environ.items()
@@ -977,6 +989,10 @@ class Queue(DispatchCase):
     def test_admit_names_the_pressure_that_blocks(self):
         out = self.ok("admit", DISPATCH_MAX_LOAD="-1")
         self.assertTrue(out[1].startswith("blocked: load "), out)
+
+    def test_admit_blocks_when_memory_is_short(self):
+        out = self.ok("admit", DISPATCH_MAX_MEMORY="-1", DISPATCH_MAX_SWAP_GB="-1")
+        self.assertRegex(out[1], r"^blocked: (memory|swap) 0")
 
     def test_unqueue_drops_a_queued_spec(self):
         self.queue("10", "11")

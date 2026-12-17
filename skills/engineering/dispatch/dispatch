@@ -17,6 +17,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "drive-spec"))
+from machine_memory import read_memory
+
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "dispatch"
 ACKED = STATE_DIR / "acked.json"
 REPORTED = STATE_DIR / "reported.json"
@@ -27,6 +30,7 @@ FETCH_SECONDS = 120
 MERGED_PR = re.compile(r"Merge pull request #(\d+) from \S+?/(\S+)")
 MAX_CPU = float(os.environ.get("DISPATCH_MAX_CPU", 40))
 MAX_MEMORY = float(os.environ.get("DISPATCH_MAX_MEMORY", 5))
+MAX_SWAP_GB = float(os.environ["DISPATCH_MAX_SWAP_GB"]) if os.environ.get("DISPATCH_MAX_SWAP_GB") else None
 MAX_LOAD = float(os.environ.get("DISPATCH_MAX_LOAD", os.cpu_count() or 1))
 STALL_SECONDS = 15 * 60
 TICK_SECONDS = float(os.environ.get("DISPATCH_TICK_SECONDS", 60))
@@ -277,26 +281,28 @@ def repo_root(d):
     return str(d.parents[2])
 
 
-def pressure(kind, window):
+def cpu_pressure():
+    """Percent of the last minute some task waited for a CPU; None where the kernel does not say, as on macOS."""
     try:
-        for text in Path(f"/proc/pressure/{kind}").read_text().splitlines():
+        for text in Path("/proc/pressure/cpu").read_text().splitlines():
             if text.startswith("some "):
-                return float(dict(p.split("=") for p in text.split()[1:])[window])
+                return float(dict(p.split("=") for p in text.split()[1:])["avg60"])
     except (OSError, KeyError, ValueError):
         pass
-    return 0.0
+    return None
 
 
 def admit():
-    cpu, mem, load = pressure("cpu", "avg60"), pressure("memory", "avg10"), os.getloadavg()[1]
+    cpu, load = cpu_pressure(), os.getloadavg()[1]
+    memory, shortage = read_memory(MAX_MEMORY, MAX_SWAP_GB)
     reasons = []
-    if cpu > MAX_CPU:
+    if cpu is not None and cpu > MAX_CPU:
         reasons.append(f"cpu {cpu:.0f}% > {MAX_CPU:.0f}%")
-    if mem > MAX_MEMORY:
-        reasons.append(f"memory {mem:.0f}% > {MAX_MEMORY:.0f}%")
+    if shortage:
+        reasons.append(shortage)
     if load > MAX_LOAD:
         reasons.append(f"load {load:.1f} > {MAX_LOAD:g}")
-    return {"cpu": cpu, "memory": mem, "load": load, "reasons": reasons}
+    return {"cpu": cpu, "memory": memory, "load": load, "reasons": reasons}
 
 
 def load_queue():
@@ -447,8 +453,8 @@ def cmd_recover(dirs, actions):
 
 def cmd_admit():
     v = admit()
-    print(f"cpu {v['cpu']:.1f}% (max {MAX_CPU:.0f}), memory {v['memory']:.1f}% (max {MAX_MEMORY:.0f}), "
-          f"load {v['load']:.1f} (max {MAX_LOAD:g})")
+    cpu = "unknown" if v["cpu"] is None else f"{v['cpu']:.1f}% (max {MAX_CPU:.0f})"
+    print(f"cpu {cpu}, {v['memory']}, load {v['load']:.1f} (max {MAX_LOAD:g})")
     print("blocked: " + "; ".join(v["reasons"]) if v["reasons"] else "clear")
 
 

@@ -1,7 +1,9 @@
 """Tests for the drive-spec script. Run from this directory: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_drive_spec"""
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -11,6 +13,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("drive-spec")
 loader = importlib.machinery.SourceFileLoader("drive_spec", str(SCRIPT))
@@ -138,6 +141,24 @@ class NetworkRetry(unittest.TestCase):
         with self.assertRaises(ds.Failed):
             ds.gh("repos/a/b/issues/1/comments", "-f", "body=x")
         self.assertEqual(len(self.calls), 3)
+
+
+class WaitForMemory(unittest.TestCase):
+    def wait(self, *shortages):
+        answers = [("", s) for s in shortages]
+        run = mock.Mock()
+        with mock.patch.object(ds, "read_memory", side_effect=answers), \
+                mock.patch.object(ds.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            return ds.wait_for_memory(run, 11), sleep.call_count, run.status.call_args_list
+
+    def test_goes_on_at_once_with_room(self):
+        self.assertEqual(self.wait(None), (None, 0, []))
+
+    def test_waits_until_memory_is_back_and_says_so_in_the_status(self):
+        short = "memory pressure warning"
+        result, sleeps, statuses = self.wait(short, short, None)
+        self.assertEqual((result, sleeps), (None, 2))
+        self.assertEqual(statuses[0].kwargs, {"summary": f"waiting for memory before #11: {short}"})
 
 
 class Guarded(unittest.TestCase):
@@ -413,6 +434,18 @@ print(json.dumps({"type": "result", "result": text}), flush=True)
 GATE = 'echo run >> "$COUNTER"; test ! -f RED'
 
 
+FAKE_SYSCTL = r'''
+import os, sys
+calm = {"kern.memorystatus_vm_pressure_level": "1", "vm.swapusage": "total = 0.00M  used = 0.00M  free = 0.00M",
+        "hw.memsize": "34359738368"}
+name = sys.argv[-1]
+if name in calm:
+    print(calm[name])
+else:
+    os.execv("/usr/sbin/sysctl", ["sysctl", *sys.argv[1:]])
+'''
+
+
 class Cli(unittest.TestCase):
     """The script end to end: real git against a bare origin, a fake `gh` holding the tracker, a fake agent."""
 
@@ -420,13 +453,13 @@ class Cli(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="drive-spec-test-")).resolve()
         self.origin, self.repo, self.counter = self.tmp / "origin.git", self.tmp / "repo", self.tmp / "gate-runs"
         (self.tmp / "bin").mkdir()
-        for name, src in (("gh", FAKE_GH), ("claude", FAKE_AGENT)):
+        for name, src in (("gh", FAKE_GH), ("claude", FAKE_AGENT), ("sysctl", FAKE_SYSCTL)):
             f = self.tmp / "bin" / name
             f.write_text(f"#!{sys.executable}\n{src}")
             f.chmod(0o755)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "REX_", "CLAUDE_CODE_"))}
         self.env.update(PATH=f"{self.tmp / 'bin'}:{os.environ['PATH']}", FIX=str(self.tmp),
-                        COUNTER=str(self.counter), DRIVE_SPEC_POLL_SECONDS="0", GIT_AUTHOR_NAME="t",
+                        COUNTER=str(self.counter), DRIVE_SPEC_MAX_MEMORY="101", DRIVE_SPEC_POLL_SECONDS="0", GIT_AUTHOR_NAME="t",
                         GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
                         GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
         self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
@@ -508,6 +541,16 @@ class Build(Cli):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.spawns(11), ["start", "resume"])
         self.assertEqual(self.gate_runs(), 3)
+
+    def test_halts_before_a_slice_when_memory_stays_short(self):
+        self.env.update(DRIVE_SPEC_MAX_MEMORY="-1", DRIVE_SPEC_MAX_SWAP_GB="-1", DRIVE_SPEC_MEMORY_WAIT_MINUTES="0")
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.spawns(11), [])
+        self.assertIn("no memory to build #11", self.comments(10)[-1])
+        self.assertNotIn("agent:blocked", self.load()["issues"]["11"]["labels"])
+        self.env.update(DRIVE_SPEC_MAX_MEMORY="101", DRIVE_SPEC_MAX_SWAP_GB="99")
+        self.assertEqual(self.ds("build", 10).returncode, 0)
 
     def test_halts_after_max_reds(self):
         self.config({"verify": GATE, "maxReds": 2})

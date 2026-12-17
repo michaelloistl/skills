@@ -41,9 +41,13 @@ A launch queues when any of these holds; each limit has an env override.
 
 | Reading | Limit | Override |
 |---|---|---|
-| `/proc/pressure/cpu` `some avg60` | > 40 | `DISPATCH_MAX_CPU` |
-| `/proc/pressure/memory` `some avg10` | > 5 | `DISPATCH_MAX_MEMORY` |
+| Linux: `/proc/pressure/cpu` `some avg60` | > 40 | `DISPATCH_MAX_CPU` |
+| Linux: `/proc/pressure/memory` `some avg10` | > 5 | `DISPATCH_MAX_MEMORY` |
+| macOS: `kern.memorystatus_vm_pressure_level` | warning or critical | none |
+| macOS: swap used | > the size of RAM | `DISPATCH_MAX_SWAP_GB` |
 | 5-minute load average, which sees steady work on every core that CPU pressure misses | > the CPU count | `DISPATCH_MAX_LOAD` |
+
+A reading the machine does not give shows as `unknown` and never queues a launch. Memory is read by [`../drive-spec/machine_memory.py`](../drive-spec/machine_memory.py), which `drive-spec build` shares.
 
 ## State
 

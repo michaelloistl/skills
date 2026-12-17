@@ -22,6 +22,10 @@ Where it keeps things, under `$(git rev-parse --git-common-dir)/drive-spec/`:
 - `spec-<n>/`: briefs, agent logs, `landed.json` (each slice's commits, deviations, unverified), `review.json` (done for `done_head`), `plan.json` (the last plan read), and `lock`, held by the one `build`, `review` or `verify` running on the spec.
 - `<name>/verdicts/`: one gate verdict per commit, never rerun, and the count of reds in a row, reset when a halted run is resumed.
 
+## Memory
+
+Before it starts a slice, or resumes one whose agent has ended, `build` reads the machine's memory with `machine_memory.py`, by the limits in [dispatch's Admission](../dispatch/README.md#admission). While memory is short it waits, checking every 30 seconds with the shortage in the status summary, then halts with no slice labelled blocked. Env overrides: `DRIVE_SPEC_MEMORY_WAIT_MINUTES` (30), `DRIVE_SPEC_MAX_MEMORY` (Linux, percent), `DRIVE_SPEC_MAX_SWAP_GB` (macOS).
+
 ## Tests
 
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_drive_spec` from this directory: real git against a bare origin, a fake `gh` holding the tracker, a fake `claude` agent.
