@@ -39,7 +39,7 @@ READY_SECONDS = float(os.environ.get("DISPATCH_READY_SECONDS", 90))
 SETTLE_SECONDS = float(os.environ.get("DISPATCH_SETTLE_SECONDS", 30))
 TITLE = re.compile(r"\b(?:drive-spec|spec)[- ](\d+)\b")
 
-ORDER = ["DIALOG", "ASK", "HALT", "STALL", "GONE", "PAUSE", "PR"]
+ORDER = ["DIALOG", "ASK", "HALT", "STALL", "GONE", "MEMORY", "PAUSE", "PR"]
 
 
 def run(cmd, env=None):
@@ -225,6 +225,8 @@ def classify(n, data, pane, session, acked, archived=None):
         row.update(attention="GONE", detail=f"no session; last {row['step']}: {row['summary']}")
     elif state == "running" and not live and (row["age"] or 0) > STALL_SECONDS:
         row.update(attention="STALL", detail=f"quiet {short_age(row['age'])} at {row['step']}")
+    elif state == "running" and data.get("memory_wait") and (row["age"] or 0) <= STALL_SECONDS:
+        row.update(attention="MEMORY", detail=f"waiting for memory: {data['memory_wait']}")
     elif state == "paused":
         row.update(attention="PAUSE", detail=f"{row['summary']} → /drive-spec {n}")
     elif state == "done" and acked.get(n) != data.get("updated_at"):

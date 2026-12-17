@@ -283,6 +283,12 @@ class Status(DispatchCase):
         self.spec(state="halted", summary="export test red.", next="drive-spec build 10")
         self.assertEqual(self.ok("status"), ["NEEDS YOU", " 10 HALT export test red. → /drive-spec 10"])
 
+    def test_a_spec_waiting_for_memory_needs_you(self):
+        self.spec(pane="p1", memory_wait="#11 not started: memory pressure warning")
+        self.pane()
+        self.assertEqual(self.ok("status"), [
+            "NEEDS YOU", " 10 MEMORY waiting for memory: #11 not started: memory pressure warning"])
+
     def test_a_quiet_running_spec_stalls(self):
         self.spec(updated_at=stamp(20), pane="p1")
         self.pane()

@@ -1024,19 +1024,23 @@ def wait_for_memory(run, m):
     """Hold slice `m` while the machine is short of memory, since a build killed mid-slice leaves its work uncommitted.
     Returns the shortage when it outlasts the wait, else None."""
     deadline = time.monotonic() + MEMORY_WAIT_MINUTES * 60
+    until = (datetime.now() + timedelta(minutes=MEMORY_WAIT_MINUTES)).strftime("%H:%M")
     waited = False
     while True:
         shortage = read_memory(MAX_MEMORY, MAX_SWAP_GB)[1]
         if not shortage:
             if waited:
+                run.status(memory_wait=None, summary=f"memory is back: going on with #{m}")
                 print(f"memory is back: going on with #{m}", flush=True)
             return None
         if time.monotonic() >= deadline:
+            run.status(memory_wait=None)
             return shortage
+        wait = f"#{m} not started: {shortage}; halts at {until} if memory stays short"
         if not waited:
-            print(f"waiting for memory before #{m}: {shortage}", flush=True)
+            print(f"WAITING FOR MEMORY: {wait}", flush=True)
         waited = True
-        run.status(summary=f"waiting for memory before #{m}: {shortage}")
+        run.status(memory_wait=wait, summary=f"WAITING FOR MEMORY: {wait}")
         time.sleep(MEMORY_POLL_SECONDS)
 
 
@@ -1054,7 +1058,7 @@ def cmd_build(spec, base):
     branch = open_worktree(run, plan, base)
     add_label(run, spec, IN_PROGRESS)
     run.status(step="build", state="running", branch=branch, summary=f"spec worktree on {branch}",
-               next=f"drive-spec build {spec}", question=None)
+               next=f"drive-spec build {spec}", question=None, memory_wait=None)
     print(f"worktree {run.wt} on {branch}", flush=True)
     while True:
         plan = make_plan(run)

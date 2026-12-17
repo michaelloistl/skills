@@ -24,7 +24,7 @@ Where it keeps things, under `$(git rev-parse --git-common-dir)/drive-spec/`:
 
 ## Memory
 
-Before it starts a slice, or resumes one whose agent has ended, `build` reads the machine's memory with `machine_memory.py`, by the limits in [dispatch's Admission](../dispatch/README.md#admission). While memory is short it waits, checking every 30 seconds with the shortage in the status summary, then halts with no slice labelled blocked. Env overrides: `DRIVE_SPEC_MEMORY_WAIT_MINUTES` (30), `DRIVE_SPEC_MAX_MEMORY` (Linux, percent), `DRIVE_SPEC_MAX_SWAP_GB` (macOS).
+Before it starts a slice, or resumes one whose agent has ended, `build` reads the machine's memory with `machine_memory.py`, by the limits in [dispatch's Admission](../dispatch/README.md#admission). While memory is short it waits, checking every 30 seconds, then halts with no slice labelled blocked. While it waits, the status file holds `memory_wait`: the slice, the shortage and when it halts. Dispatch reports it as `MEMORY` and drive-spec-view shows it in a yellow card. Env overrides: `DRIVE_SPEC_MEMORY_WAIT_MINUTES` (30), `DRIVE_SPEC_MAX_MEMORY` (Linux, percent), `DRIVE_SPEC_MAX_SWAP_GB` (macOS).
 
 ## Tests
 

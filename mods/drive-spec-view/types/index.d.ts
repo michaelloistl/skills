@@ -30,6 +30,8 @@ export type Run = {
   next: string
   question: string
   isBlocking: boolean
+  /** What a build held for memory waits on; empty when it is not waiting. */
+  memoryWait: string
   base: string
   branch: string
   prUrl: string

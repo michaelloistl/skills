@@ -246,6 +246,15 @@ class RenderTest(unittest.TestCase):
         age = next(s for l in lines for s in l if s.text == 'updated 1h00m ago')
         self.assertEqual(age.fg, 'error')
 
+    def test_a_wait_for_memory_is_boxed_until_the_run_goes_quiet(self):
+        wait = {'memory_wait': '#10 not started: memory pressure warning'}
+        out, _ = self.text(self.model(status=wait))
+        self.assertIn('▲ waiting for memory', out)
+        self.assertIn('#10 not started: memory pressure warning', out)
+        self.assertNotIn('▲ waiting for memory', self.text(self.model())[0])
+        out, _ = self.text(self.model(status={**wait, 'updated_at': iso(NOW - 3600)}))
+        self.assertNotIn('▲ waiting for memory', out)
+
     def test_a_quiet_agent_is_flagged(self):
         m = self.model()
         m['slices'][1]['agent']['quiet'] = 600

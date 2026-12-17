@@ -158,7 +158,10 @@ class WaitForMemory(unittest.TestCase):
         short = "memory pressure warning"
         result, sleeps, statuses = self.wait(short, short, None)
         self.assertEqual((result, sleeps), (None, 2))
-        self.assertEqual(statuses[0].kwargs, {"summary": f"waiting for memory before #11: {short}"})
+        wait = statuses[0].kwargs["memory_wait"]
+        self.assertRegex(wait, rf"^#11 not started: {short}; halts at \d\d:\d\d if memory stays short$")
+        self.assertEqual(statuses[0].kwargs["summary"], f"WAITING FOR MEMORY: {wait}")
+        self.assertIsNone(statuses[-1].kwargs["memory_wait"])
 
 
 class Guarded(unittest.TestCase):

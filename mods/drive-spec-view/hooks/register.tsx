@@ -517,6 +517,7 @@ async function load($: EngineInterface, forcePlan: boolean): Promise<void> {
         : plan?.refuse ? `drive-spec refuses it: ${plan.refuse}` : `No run yet: /drive-spec ${spec} starts one.`,
       next: str(status.next), question: str(status.question),
       isBlocking: status.question_blocking !== false && status.state === 'waiting',
+      memoryWait: status.state === 'running' ? str(status.memory_wait) : '',
       base: str(status.base), branch: str(status.branch), prUrl: str(status.pr_url),
       ...(updated !== undefined ? { age: shown(now - updated) } : {}),
       title: plan?.title ?? '',
@@ -648,9 +649,10 @@ export const register: Register = on => {
       )
     }
 
-    const color = STATE_COLOR[run.state] ?? 'inactive'
     const i = STEPS.indexOf(run.step)
     const stalled = run.age !== undefined && run.age > STALE_RUN_S && run.state === 'running'
+    const memoryWait = stalled ? '' : run.memoryWait
+    const color = memoryWait ? 'warning' : STATE_COLOR[run.state] ?? 'inactive'
     const landed = run.slices.filter(s => s.state === 'landed').length
     const pr = /\/pull\/(\d+)/.exec(run.prUrl)?.[1]
 
@@ -713,6 +715,13 @@ export const register: Register = on => {
           <Box flexDirection="column" marginTop={1} borderStyle="round" borderColor={run.isBlocking ? 'warning' : 'subtle'} paddingX={1}>
             <Text bold color={run.isBlocking ? 'warning' : 'subtle'}>{run.isBlocking ? '▲ waiting on you' : 'note for you'}</Text>
             <Text wrap="wrap">{run.question}</Text>
+          </Box>
+        )}
+
+        {memoryWait && (
+          <Box flexDirection="column" marginTop={1} borderStyle="round" borderColor="warning" paddingX={1}>
+            <Text bold color="warning">▲ waiting for memory</Text>
+            <Text wrap="wrap">{memoryWait}</Text>
           </Box>
         )}
 

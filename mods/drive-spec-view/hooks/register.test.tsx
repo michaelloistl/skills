@@ -31,6 +31,7 @@ const LOG = '/repo/.git/drive-spec/spec-10/logs/agent-12-implementer.log'
 
 const SPEC_10 = {
   spec: 10, repo: 'o/r', session_id: 'sess-1', step: 'build', state: 'running',
+  memory_wait: '#13 not started: memory pressure warning',
   summary: 'landed 1/3; building #12', next: 'integrate #12', base: 'main', branch: 'agent/local-spec-10-export',
   pr_url: 'https://github.com/o/r/pull/50', updated_at: '2026-11-26T09:59:00Z',
   agents: { '12': { role: 'implementer', log: LOG, started_at: '2026-11-26T09:40:00Z' } },
@@ -116,6 +117,8 @@ test('shows the run this session drives, with its steps, slices and agent', asyn
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /◎ this session/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /▲ waiting for memory/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /#13 not started: memory pressure warning/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /Export history/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /step 6 of 11 · build/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /▶ +6 build/ })).toBeTruthy()

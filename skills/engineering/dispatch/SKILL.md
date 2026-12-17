@@ -31,6 +31,7 @@ Each line is `<spec> <TAG> <detail>`. Relay it in one line unless the table says
 | `HALT` | a slice went red | why, and the resume command |
 | `STALL` | running, but no agent activity for 15 minutes | how long and at which step |
 | `GONE` | running, but its session has disappeared | the last step |
+| `MEMORY` | the machine is short of memory, so the build holds its next slice | which slice waits, the shortage, when it halts, and that closing apps or idle sessions lets it go on |
 | `PAUSE` | ceiling, held slices, or a dry run | the resume command |
 | `PR` | the draft PR is ready | the URL |
 | `OVERLAP` | a finished spec's draft PR touches files that just landed in base, and no session is left to merge them | the PR's spec, what landed, and the files |

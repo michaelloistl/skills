@@ -986,6 +986,11 @@ def render_run(model, width):
     updated = parse_time(st.get('updated_at') or '')
     age = now - updated if updated else None
     stalled = age is not None and age > STALE_RUN_S and state == 'running'
+    if st.get('memory_wait') and state == 'running' and not stalled:
+        color = 'warning'
+        lines += card([[Seg(t)] for t in wrap(st['memory_wait'], inner_w)], width, color,
+                      [Seg('▲ waiting for memory', fg=color, bold=True)])
+        lines.append(blank(width))
     where = f'step {STEPS.index(step) + 1} of {len(STEPS)} · {step}' if step in STEPS else \
         '' if state == UNSTARTED else f'step {step}'
     inner = [[chip(state.upper(), color), Seg('  ' + where, bold=True, flex=True)], []]
