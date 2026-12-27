@@ -7,6 +7,7 @@ const RETRY_MS = 2_000 // doubles per failure, up to FRESH_MS: at startup Linear
 const LINEAR_SERVERS = ['plugin:linear:linear', 'linear', 'claude.ai Linear']
 
 export type Ref = { kind: 'github' | 'linear'; id: string }
+export type Issue = { title: string; url?: string }
 type SessionRecord = { sessionId?: unknown; name?: unknown; nameSource?: unknown }
 
 /** The issue a session name gives: a Linear key in capitals (`FOL-2505`), `#904`, or a number standing between
@@ -19,35 +20,38 @@ export function issueRef(name: string, isGiven: boolean): Ref | undefined {
   return number ? { kind: 'github', id: number[1]! } : undefined
 }
 
-export function titleLine(ref: Ref, title: string): string {
-  return `${ref.kind === 'github' ? '#' : ''}${ref.id} ${title.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim()}`
+/** The line to draw: an OSC 8 link to the issue, which the terminal opens on cmd+click. */
+export function titleLine(ref: Ref, { title, url }: Issue): string {
+  const text = `${ref.kind === 'github' ? '#' : ''}${ref.id} ${title.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim()}`
+  return url ? `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\` : text
 }
 
-function titleIn(json: string): string | undefined {
+function issueIn(json: string): Issue | undefined {
   try {
-    const title = (JSON.parse(json) as { title?: unknown } | null)?.title
-    return typeof title === 'string' && title.trim() ? title : undefined
+    const { title, url } = (JSON.parse(json) ?? {}) as { title?: unknown; url?: unknown }
+    if (typeof title !== 'string' || !title.trim()) return undefined
+    return typeof url === 'string' && /^https:\/\/[\x21-\x7e]+$/.test(url) ? { title, url } : { title }
   } catch {
     return undefined
   }
 }
 
-async function fetchTitle($: EngineInterface, ref: Ref, cwd: string): Promise<string | undefined> {
+async function fetchIssue($: EngineInterface, ref: Ref, cwd: string): Promise<Issue | undefined> {
   if (ref.kind === 'github') {
     try {
-      const r = await $.process.run(['gh', 'issue', 'view', ref.id, '--json', 'title'], { cwd, timeoutMs: 20_000 })
-      return r.exitCode === 0 ? titleIn(r.stdout) : undefined
+      const r = await $.process.run(['gh', 'issue', 'view', ref.id, '--json', 'title,url'], { cwd, timeoutMs: 20_000 })
+      return r.exitCode === 0 ? issueIn(r.stdout) : undefined
     } catch {
       return undefined
     }
   }
   for (const server of LINEAR_SERVERS) {
     try {
-      const r = await $.mcp.call(server, 'get_issue', { id: ref.id, fields: ['title'] })
+      const r = await $.mcp.call(server, 'get_issue', { id: ref.id, fields: ['title', 'url'] })
       if (r.isError) continue
       for (const block of r.content) {
-        const title = block.type === 'text' && typeof block.text === 'string' ? titleIn(block.text) : undefined
-        if (title) return title
+        const issue = block.type === 'text' && typeof block.text === 'string' ? issueIn(block.text) : undefined
+        if (issue) return issue
       }
     } catch {
       // Not a server of this session, or not connected: try the next.
@@ -87,7 +91,7 @@ async function sessionRecord($: EngineInterface, id: string): Promise<SessionRec
   return undefined
 }
 
-type Entry = { title?: string; failures: number; dueAt: number }
+type Entry = { issue?: Issue; failures: number; dueAt: number }
 const entries = new Map<string, Entry>()
 let shown: string | undefined
 let isBusy = false
@@ -110,14 +114,14 @@ async function refresh($: EngineInterface): Promise<void> {
     const key = ref.kind === 'github' ? `${cwd} ${ref.id}` : ref.id
     const entry = entries.get(key) ?? { failures: 0, dueAt: 0 }
     entries.set(key, entry)
-    show($, entry.title && titleLine(ref, entry.title))
+    show($, entry.issue && titleLine(ref, entry.issue))
     if ((await $.clock.now()) < entry.dueAt) return
-    const title = await fetchTitle($, ref, cwd)
-    entry.failures = title ? 0 : entry.failures + 1
-    entry.title = title ?? entry.title
-    const wait = title ? FRESH_MS : Math.min(FRESH_MS, RETRY_MS * 2 ** (entry.failures - 1))
+    const issue = await fetchIssue($, ref, cwd)
+    entry.failures = issue ? 0 : entry.failures + 1
+    entry.issue = issue ?? entry.issue
+    const wait = issue ? FRESH_MS : Math.min(FRESH_MS, RETRY_MS * 2 ** (entry.failures - 1))
     entry.dueAt = (await $.clock.now()) + wait
-    show($, entry.title && titleLine(ref, entry.title))
+    show($, entry.issue && titleLine(ref, entry.issue))
   } finally {
     isBusy = false
   }

@@ -9,6 +9,10 @@ async function until(isDone: () => boolean): Promise<void> {
   for (let i = 0; i < 200 && !isDone(); i++) await new Promise<void>(r => setTimeout(r, 5))
 }
 
+const link = (url: string, text: string) => `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`
+const GH_URL = 'https://github.com/o/r/issues/904'
+const LINEAR_URL = 'https://linear.app/x/issue/FOL-2505/duplicate-a-project'
+
 describe('issueRef', () => {
   test('reads a GitHub number from a name the person gave', () => {
     for (const name of ['904', '#904', 'spec-904', 'drive-spec-904', '904-export', 'fix 904', 'GH-904']) {
@@ -30,8 +34,13 @@ describe('issueRef', () => {
 })
 
 test('puts the title on one line', () => {
-  expect(titleLine({ kind: 'github', id: '9' }, ' Export\n history ')).toBe('#9 Export history')
-  expect(titleLine({ kind: 'linear', id: 'FOL-9' }, '\x1b[31mExport')).toBe('FOL-9 [31mExport')
+  expect(titleLine({ kind: 'github', id: '9' }, { title: ' Export\n history ' })).toBe('#9 Export history')
+  expect(titleLine({ kind: 'linear', id: 'FOL-9' }, { title: '\x1b[31mExport' })).toBe('FOL-9 [31mExport')
+})
+
+test('links the line to the issue', () => {
+  expect(titleLine({ kind: 'github', id: '9' }, { title: 'Export', url: 'https://github.com/o/r/issues/9' }))
+    .toBe(link('https://github.com/o/r/issues/9', '#9 Export'))
 })
 
 test('shows the named issue, follows a rename and clears', async ($, on) => {
@@ -51,13 +60,13 @@ test('shows the named issue, follows a rename and clears', async ($, on) => {
   on('fs.read', () => ({ value: JSON.stringify({ sessionId: 'sess-1', name, nameSource: 'user' }) }))
   on('process.run', (_, e) => {
     ghCalls++
-    expect(e.argv).toEqual(['gh', 'issue', 'view', '904', '--json', 'title'])
-    return { value: { exitCode: 0, stdout: '{"title":"Door Schedule"}', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    expect(e.argv).toEqual(['gh', 'issue', 'view', '904', '--json', 'title,url'])
+    return { value: { exitCode: 0, stdout: JSON.stringify({ title: 'Door Schedule', url: GH_URL }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('mcp.call', (_, e) => {
     servers.push(e.server)
     if (e.server !== 'linear') throw new Error('no such server')
-    return { value: { isError: false, content: [{ type: 'text', text: '{"title":"Duplicate a Project","id":"FOL-2505"}' }] } }
+    return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify({ title: 'Duplicate a Project', url: LINEAR_URL }) }] } }
   })
   let redraws = 0
   on('ui.invalidate', () => {
@@ -69,7 +78,7 @@ test('shows the named issue, follows a rename and clears', async ($, on) => {
   on('ui.render', { component: 'StatusLine' }, (engine, e) => {
     drawn.push(e.props.text)
     const { Text } = engine.ui.resolve(e)
-    return <Text>{e.props.text ?? ''}</Text>
+    return <Text>drawn</Text>
   })
   const line = async (text: string | null) => {
     const ui = await $.ui.mount({
@@ -84,13 +93,13 @@ test('shows the named issue, follows a rename and clears', async ($, on) => {
 
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await until(() => redraws === 1)
-  expect(await line('Opus')).toBe('#904 Door Schedule\nOpus')
-  expect(await line(null)).toBe('#904 Door Schedule')
+  expect(await line('Opus')).toBe(`${link(GH_URL, '#904 Door Schedule')}\nOpus`)
+  expect(await line(null)).toBe(link(GH_URL, '#904 Door Schedule'))
 
   name = 'FOL-2505'
   tick()
   await until(() => redraws === 3)
-  expect(await line('Opus')).toBe('FOL-2505 Duplicate a Project\nOpus')
+  expect(await line('Opus')).toBe(`${link(LINEAR_URL, 'FOL-2505 Duplicate a Project')}\nOpus`)
   expect(servers).toEqual(['plugin:linear:linear', 'linear'])
 
   name = 'qa'
