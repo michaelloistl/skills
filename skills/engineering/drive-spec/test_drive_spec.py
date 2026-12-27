@@ -81,7 +81,8 @@ class Fill(unittest.TestCase):
 
     def test_every_brief_fills(self):
         ds.fill(ds.HERE / "IMPLEMENTER.md", {"path": "/w", "repo": "a/b", "m": 11, "spec": 10, "start": "abc"})
-        ds.fill(ds.HERE / "FIXER.md", {"path": "/w", "findings": "/f.json", "spec": 10})
+        fixer = ds.fill(ds.HERE / "FIXER.md", {"path": "/w", "findings": "/f.json", "spec": 10, "which": "Fix it"})
+        self.assertNotIn("<", fixer.replace("<findings>", ""))
         out = ds.fill(ds.HERE.parent / "review-fix-pr" / "REVIEWER.md",
                       {"path": "/w", "base": "origin/main", "head": "h", "out": "/o", "spec pointer": "#10"})
         self.assertNotIn("<If", out)
@@ -482,7 +483,10 @@ class Cli(unittest.TestCase):
         self.wt = self.repo / ".claude" / "worktrees" / "spec-10"
         self.notes = self.repo / ".git" / "drive-spec" / "spec-10"
 
-    def config(self, cfg):
+    def config(self, cfg, slice_gate=True):
+        """`slice_gate` sets `sliceVerify` to the verify gate, so a red slice goes back to its agent."""
+        if slice_gate and "sliceVerify" not in cfg:
+            cfg = dict(cfg, sliceVerify=cfg["verify"])
         (self.repo / ".claude").mkdir(exist_ok=True)
         (self.repo / ".claude" / "drive-spec.json").write_text(json.dumps(cfg))
 
@@ -626,6 +630,19 @@ class Build(Cli):
         self.assertEqual(self.counter.read_text().split(), ["slice", "slice"])
         self.assertIn("reviewer subagent", self.ds("review", 10).stdout)
         self.assertEqual(self.counter.read_text().split(), ["slice", "slice", "run"])
+
+    def test_with_no_slice_gate_slices_land_on_their_agents_checks_and_the_review_runs_the_gate_once(self):
+        self.config({"verify": GATE, "qa": False}, slice_gate=False)
+        self.mode(11, "red-once")
+        r = self.ds("build", 10)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.gate_runs(), 0)
+        self.assertEqual(self.spawns(11), ["start"])
+        self.assertIn("checked by its agent at", self.comments(11)[0])
+        r = self.ds("review", 10)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("next: a fresh fixer subagent", r.stdout)
+        self.assertEqual(self.gate_runs(), 1)
 
     def test_a_slice_for_a_person_does_not_hold_the_run(self):
         self.state["issues"]["12"]["labels"] = ["ready-for-hitl"]
@@ -803,7 +820,7 @@ class Review(Cli):
         self.git(self.wt, "commit", "-qm", "Break the gate")
         r = self.ds("review", 10)
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        self.assertIn("next: a fixer subagent", r.stdout)
+        self.assertIn("next: a fresh fixer subagent", r.stdout)
         self.assertEqual((self.status()["step"], self.status()["state"]), ("review", "running"))
         red = json.loads(next((self.notes / "review").glob("red-*.json")).read_text())
         self.assertIn(".log", red["findings"][0]["fails"])
@@ -814,6 +831,53 @@ class Review(Cli):
         self.ds("review", 10)
         r = self.ds("finish", 10, "done")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def findings_file(self):
+        return next((self.notes / "review").glob("findings-*.json"))
+
+    def test_findings_go_to_fresh_fixers_in_batches_by_file_with_one_gate_after_the_last(self):
+        self.ds("review", 10)
+        bug = {"kind": "bug", "line": 1, "fails": "x"}
+        self.findings(*[dict(bug, path="slice-11.txt", finding=f"A{i}.") for i in range(3)],
+                      *[dict(bug, path="slice-12.txt", finding=f"B{i}.") for i in range(3)],
+                      dict(bug, path="README", finding="C."))
+        r = self.ds("review", 10)
+        self.assertIn("next: a fresh fixer subagent", r.stdout)
+        batches = [x.get("batch") for x in json.loads(self.findings_file().read_text())["findings"]]
+        self.assertEqual(batches, [1, 1, 1, None, None, None, None])
+        brief = next((self.notes / "review").glob("fix-*-1.md")).read_text()
+        self.assertIn('Fix each finding marked `"batch": 1`', brief)
+        self.assertIn("fixing batch 1: 3 finding(s), 4 after it", self.status()["summary"])
+        self.assertIn("fixer subagent", self.ds("review", 10).stdout)
+        self.assertFalse(list((self.notes / "review").glob("fix-*-2.md")))
+        runs = self.gate_runs()
+        (self.wt / "slice-11.txt").write_text("fixed\n")
+        self.git(self.wt, "commit", "-qam", "Fix A")
+        r = self.ds("review", 10)
+        self.assertIn("fix-", r.stdout)
+        batches = [x.get("batch") for x in json.loads(self.findings_file().read_text())["findings"]]
+        self.assertEqual(batches, [1, 1, 1, 2, 2, 2, 2])
+        self.assertEqual(self.gate_runs(), runs)
+        (self.wt / "slice-12.txt").write_text("fixed\n")
+        self.git(self.wt, "commit", "-qam", "Fix B and C")
+        r = self.ds("review", 10)
+        self.assertIn("review done: 7 finding(s) fixed", r.stdout)
+        self.assertEqual(self.gate_runs(), runs + 1)
+
+    def test_a_red_after_the_fixes_goes_to_a_fresh_fixer(self):
+        self.ds("review", 10)
+        self.findings({"kind": "bug", "path": "slice-11.txt", "line": 1, "finding": "Wrong.", "fails": "x"})
+        self.ds("review", 10)
+        (self.wt / "RED").write_text("x\n")
+        self.git(self.wt, "add", "RED")
+        self.git(self.wt, "commit", "-qm", "Fix it badly")
+        r = self.ds("review", 10)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("fix-red-", r.stdout)
+        self.assertIn("red after the review fixes", next((self.notes / "review").glob("red-*.json")).read_text())
+        self.git(self.wt, "rm", "-q", "RED")
+        self.git(self.wt, "commit", "-qm", "Mend it")
+        self.assertIn("review done: 1 finding(s) fixed", self.ds("review", 10).stdout)
 
     def test_a_judgement_the_operator_accepts_is_fixed_and_gated_and_the_fix_alone_reviewed(self):
         self.ds("review", 10)

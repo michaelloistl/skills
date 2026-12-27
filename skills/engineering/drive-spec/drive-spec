@@ -306,7 +306,10 @@ class Run:
         return gate
 
     def slice_gate(self):
-        return self.config.get("sliceVerify") or self.gate()
+        """The gate each slice must pass before it lands, or None: by default a slice's agent checks it with lint and
+        the tests covering its change, and the full gate runs once, on the review."""
+        gate = self.config.get("sliceVerify")
+        return gate.strip() if isinstance(gate, str) and gate.strip() else None
 
     def max_reds(self):
         return int(self.config.get("maxReds") or MAX_REDS)
@@ -707,6 +710,7 @@ def write_brief(run, name, text):
 DEFAULT_AGENT = ["claude", "-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "auto",
                  "--permission-prompts", "none"]
 DEFAULT_AGENT_RESUME = [*DEFAULT_AGENT, "--resume", "{session}"]
+BATCH = 5  # review findings one fixer takes: a fixer's context grows with every fix, and each turn re-reads it
 DEFAULT_MODELS = {"implementer": "opus", "reviewer": "opus", "fixer": "sonnet", "qa": "sonnet"}
 AGENT_ENV_DROP_PREFIXES = ("HERDR_", "REX_")
 AGENT_ENV_DROP = {"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -978,11 +982,13 @@ def drive_slice(run, s, branch):
         if not commits:
             raise Stuck("its agent reported done with no commit")
         named = "\n".join(rep["deviations"] + declared)
-        undeclared = [g for g in guarded_changes(run.wt, f"{run.gate()}\n{run.slice_gate()}", rec["start"]) if g.split(" (")[0] not in named]
+        undeclared = [g for g in guarded_changes(run.wt, f"{run.gate()}\n{run.slice_gate() or ''}", rec["start"]) if g.split(" (")[0] not in named]
         if undeclared:
             if not resume("guarded", "; ".join(undeclared)):
                 return halt(run, f"its change touches what judges it: {'; '.join(undeclared)}", m)
             continue
+        if not run.slice_gate():
+            return land(run, s, commits, rep, branch, head)
         try:
             green, line = verify(run.common, f"spec-{run.spec}", run.wt, run.slice_gate(), run.max_reds(), run.minutes())
         except Failed as e:
@@ -1006,7 +1012,8 @@ def land(run, s, commits, rep, branch, head):
     landed.append({"number": m, "title": s["title"], "commits": commits, "summary": rep["summary"],
                    "deviations": rep["deviations"], "unverified": rep["unverified"]})
     run.write_notes_json("landed.json", landed)
-    lines = [f"Landed on `{branch}` in {pr['url']}, gate green at {head[:12]}.", "", rep["summary"], "",
+    checked = f"gate green at {head[:12]}" if run.slice_gate() else f"checked by its agent at {head[:12]}"
+    lines = [f"Landed on `{branch}` in {pr['url']}, {checked}.", "", rep["summary"], "",
              *[f"- {c}" for c in commits]]
     for label, items in (("Deviations", rep["deviations"]), ("Unverified", rep["unverified"])):
         if items:
@@ -1016,7 +1023,7 @@ def land(run, s, commits, rep, branch, head):
     remove_label(run, m, IN_PROGRESS)
     remove_label(run, m, BLOCKED)
     run.status(slice=None, agents=None, pr_url=pr["url"])
-    print(f"landed #{m}: {len(commits)} commit(s), green at {head[:12]}", flush=True)
+    print(f"landed #{m}: {len(commits)} commit(s), {checked}", flush=True)
     return 0
 
 
@@ -1127,6 +1134,20 @@ def unfixed(findings):
     return [x for x in findings if x["kind"] != "judgement" and not x.get("declined") and not x.get("fixed")]
 
 
+def next_batch(findings):
+    """The next fixer's findings: the unfixed ones of the first file still to fix, then whole files after it while
+    they fit, up to BATCH findings. Findings on one file stay with one fixer unless that file alone has more."""
+    by_path = {}
+    for x in unfixed(findings):
+        by_path.setdefault(x.get("path") or "", []).append(x)
+    batch = []
+    for group in by_path.values():
+        if batch and len(batch) + len(group) > BATCH:
+            break
+        batch += group[:BATCH - len(batch)]
+    return batch
+
+
 def cmd_review(spec):
     """One review pass: base merged in and the gate on it, a red going to a fixer, the reviewer brief, then the fixer brief for every
     finding but the judgement ones, then the gate on the fix. Judgement findings go to the spec PR for the operator; one
@@ -1178,15 +1199,7 @@ def review_pass(run, plan, state):
                 return halt(run, f"the spec branch stays red: {e}")
             raise
         if not green:
-            red = run.notes / "review" / f"red-{head[:12]}.json"
-            write_brief(run, f"review/{red.name}", json.dumps({"head": head, "findings": [
-                {"kind": "bug", "finding": "The verify gate is red on the spec branch.", "fails": line}]}, indent=2))
-            brief = write_brief(run, f"review/fix-red-{head[:12]}.md", fill(HERE / "FIXER.md", {
-                "path": run.wt, "findings": red, "spec": spec}))
-            run.status(step="review", state="running", summary=f"fixing a red gate at {head[:12]}", next=nxt)
-            print(f"next: a fixer subagent on model `{model_of(run, 'fixer')}` with the prompt `Read {brief} and follow "
-                  f"it.`; then `{nxt}`")
-            return RED
+            return fix_red(run, head, line, "The verify gate is red on the spec branch.")
         git(run.wt, "push", "--quiet", "origin", "HEAD")
         out = run.notes / "review" / f"findings-{head[:12]}.json"
         if not out.exists():
@@ -1207,18 +1220,29 @@ def review_pass(run, plan, state):
         state = {"synced": True, "head": head, "findings": str(out)}
         run.write_notes_json("review.json", state)
     findings = findings_of(state["findings"])
-    to_fix = unfixed(findings)
     judgement = [x for x in findings if x["kind"] == "judgement"]
+    head = git(run.wt, "rev-parse", "HEAD")
+    batch = state.get("batch")
+    if batch:
+        mine = [x for x in findings if x.get("batch") == batch["n"]]
+        if head == batch["start"] and unfixed(mine):
+            return fix_batch(run, state, findings, batch, judgement, reprint=True)
+        for x in unfixed(mine):
+            x["fixed"] = True
+        save_findings(state, findings)
+        state["fixed"] = state.get("fixed", 0) + sum(1 for x in mine if x.get("fixed"))
+        del state["batch"]
+        run.write_notes_json("review.json", state)
+    if unfixed(findings):
+        n = 1 + max((x.get("batch", 0) for x in findings), default=0)
+        for x in next_batch(findings):
+            x["batch"] = n
+        save_findings(state, findings)
+        state["batch"] = {"n": n, "start": head}
+        run.write_notes_json("review.json", state)
+        return fix_batch(run, state, findings, state["batch"], judgement)
     judgement += [dict(x, finding=f"Declined by the fixer: {x['finding']} ({x['declined']})")
                   for x in findings if x["kind"] != "judgement" and x.get("declined")]
-    head = git(run.wt, "rev-parse", "HEAD")
-    if to_fix and head == state["head"]:
-        brief = write_brief(run, f"review/fix-{state['head'][:12]}.md", fill(HERE / "FIXER.md", {
-            "path": run.wt, "findings": state["findings"], "spec": spec}))
-        run.status(step="review", state="running", summary=f"fixing {len(to_fix)} finding(s)", next=nxt)
-        print(f"next: a fixer subagent on model `{model_of(run, 'fixer')}` with the prompt `Read {brief} and follow "
-              f"it.`; then `{nxt}`. Left to the operator: {len(judgement)} judgement call(s) in {state['findings']}")
-        return 0
     if head != state["head"]:
         try:
             green, line = verify(run.common, f"spec-{spec}", run.wt, run.gate(), run.max_reds(), run.minutes())
@@ -1227,12 +1251,9 @@ def review_pass(run, plan, state):
                 return halt(run, f"the review fixes stay red: {e}")
             raise
         if not green:
-            print(f"next: send the fixer this red with its failing tail, then `{nxt}`")
-            return RED
+            return fix_red(run, head, line, "The verify gate is red after the review fixes.")
         git(run.wt, "push", "--quiet", "origin", "HEAD")
-    for x in to_fix:
-        x["fixed"] = True
-    Path(state["findings"]).write_text(json.dumps({"head": state["head"], "findings": findings}, indent=2) + "\n")
+    fixed = state.pop("fixed", 0)
     if state.get("accepted") and head != state["head"]:
         state = later_review(run, state, state["head"], True)
         run.write_notes_json("review.json", state)
@@ -1240,9 +1261,43 @@ def review_pass(run, plan, state):
     state.update(done=True, done_head=git(run.wt, "rev-parse", "HEAD"), judgement=judgement)
     run.write_notes_json("review.json", state)
     run.status(step="qa-pr", state="running", next=f"drive-spec qa {spec}",
-               summary=f"review done: {len(to_fix)} fixed, {len(judgement)} judgement call(s) left")
-    print(f"review done: {len(to_fix)} finding(s) fixed, {len(judgement)} judgement call(s) left\n"
+               summary=f"review done: {fixed} fixed, {len(judgement)} judgement call(s) left")
+    print(f"review done: {fixed} finding(s) fixed, {len(judgement)} judgement call(s) left\n"
           f"next: drive-spec qa {spec}")
+    return 0
+
+
+def save_findings(state, findings):
+    Path(state["findings"]).write_text(json.dumps({"head": state["head"], "findings": findings}, indent=2) + "\n")
+
+
+def fix_red(run, head, line, finding):
+    """Print the brief for a fresh fixer of a red gate at `head`."""
+    nxt = f"drive-spec review {run.spec}"
+    red = run.notes / "review" / f"red-{head[:12]}.json"
+    write_brief(run, f"review/{red.name}", json.dumps({"head": head, "findings": [
+        {"kind": "bug", "finding": finding, "fails": line}]}, indent=2))
+    brief = write_brief(run, f"review/fix-red-{head[:12]}.md", fill(HERE / "FIXER.md", {
+        "path": run.wt, "findings": red, "spec": run.spec, "which": "Fix its finding"}))
+    run.status(step="review", state="running", summary=f"fixing a red gate at {head[:12]}", next=nxt)
+    print(f"next: a fresh fixer subagent on model `{model_of(run, 'fixer')}` with the prompt `Read {brief} and follow "
+          f"it.`; then `{nxt}`")
+    return RED
+
+
+def fix_batch(run, state, findings, batch, judgement, reprint=False):
+    """Print the brief for one batch of findings, each fixed by a fresh fixer so no fixer's context holds them all."""
+    spec, nxt = run.spec, f"drive-spec review {run.spec}"
+    mine = [x for x in findings if x.get("batch") == batch["n"]]
+    left = len(unfixed(findings)) - len(unfixed(mine))
+    brief = write_brief(run, f"review/fix-{state['head'][:12]}-{batch['n']}.md", fill(HERE / "FIXER.md", {
+        "path": run.wt, "findings": state["findings"], "spec": spec,
+        "which": f'Fix each finding marked `"batch": {batch["n"]}`'}))
+    run.status(step="review", state="running", next=nxt,
+               summary=f"fixing batch {batch['n']}: {len(unfixed(mine))} finding(s), {left} after it")
+    print(f"next: a fresh fixer subagent on model `{model_of(run, 'fixer')}` with the prompt `Read {brief} and follow "
+          f"it.`; then `{nxt}`" + ("" if reprint or batch["n"] > 1 else
+                                   f". Left to the operator: {len(judgement)} judgement call(s) in {state['findings']}"))
     return 0
 
 
