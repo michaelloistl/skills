@@ -274,6 +274,19 @@ def render(plan):
 ISSUE_JQ = "{number,title,body,state,pull_request,labels:[.labels[].name]}"
 
 
+def read_config(root):
+    try:
+        return json.loads((Path(root) / ".claude" / "drive-spec.json").read_text())
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        raise Failed(f".claude/drive-spec.json: {e}", REFUSE)
+
+
+def timeout_minutes(config):
+    return float(config.get("verifyTimeoutMinutes") or VERIFY_TIMEOUT_MINUTES)
+
+
 class Run:
     """Where a spec's run lives: repo, spec worktree, notes, config, status file."""
 
@@ -281,12 +294,7 @@ class Run:
         self.spec = spec
         self.common = Path(sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip())
         self.repo_dir = self.common.parent
-        try:
-            self.config = json.loads((self.repo_dir / ".claude" / "drive-spec.json").read_text())
-        except FileNotFoundError:
-            self.config = {}
-        except ValueError as e:
-            raise Failed(f".claude/drive-spec.json: {e}", REFUSE)
+        self.config = read_config(self.repo_dir)
         self.repo = repo_slug(git(self.repo_dir, "remote", "get-url", "origin"))
         self.root = self.repo_dir / (self.config.get("worktreeRoot") or ".claude/worktrees")
         self.wt = self.root / f"spec-{spec}"
@@ -315,7 +323,7 @@ class Run:
         return int(self.config.get("maxReds") or MAX_REDS)
 
     def minutes(self):
-        return float(self.config.get("verifyTimeoutMinutes") or VERIFY_TIMEOUT_MINUTES)
+        return timeout_minutes(self.config)
 
     def current(self):
         try:
@@ -603,7 +611,7 @@ def cmd_verify(name, wt, gate):
             raise Failed("verify <name> needs a worktree and --gate", REFUSE)
         common = Path(sh(["git", "-C", wt, "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip())
         hold(common, name)
-        green, _ = verify(common, name, Path(wt), gate, MAX_REDS, VERIFY_TIMEOUT_MINUTES)
+        green, _ = verify(common, name, Path(wt), gate, MAX_REDS, timeout_minutes(read_config(wt)))
     return 0 if green else RED
 
 

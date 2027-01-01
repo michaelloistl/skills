@@ -9,7 +9,7 @@ Builds a spec issue's slices one at a time on one spec branch, then reviews, QAs
 | `plan <spec> [--json] [--max-age S]` | slices in build order, each `closed`, `hitl` (labelled `ready-for-hitl` or `ready-for-human`: never built; a slice that needs it waits), `waiting` on an open issue the run will not close, which halts the build once nothing else is ready, or `todo`; exit 2 refuses the spec; `--max-age` reuses the last plan read when younger than S seconds |
 | `build <spec> [--base B]` | opens the spec worktree, then per slice: implementer agent, report check, slice gate when `sliceVerify` names one, push, close; exit 3 halts |
 | `verify <spec>` | the gate on the spec worktree's HEAD |
-| `verify <name> <worktree> --gate G` | any gate on any worktree, as `/review-fix-pr` runs it |
+| `verify <name> <worktree> --gate G` | any gate on any worktree, as `/review-fix-pr` runs it, stopped after the `verifyTimeoutMinutes` of the worktree's own `.claude/drive-spec.json` |
 | `review <spec>` | one review pass: base merged and gated, reviewer brief, a fixer brief per batch of up to five findings grouped by file, then one gate on the fixes; after a done review, the same for the commits since it |
 | `qa <spec>` | the QA subagent's prompt for `/qa-pr` |
 | `ask <spec> <question>` | posts the question on the spec, sets the status `waiting` on it, and stops the run |

@@ -60,7 +60,7 @@ A decision only the operator can make: `drive-spec ask <spec> '<question>'`. It 
 | `bootstrap` | none | run once in the spec worktree |
 | `baseBranch` | repo default | |
 | `maxReds` | 3 | reds in a row before the run halts |
-| `verifyTimeoutMinutes` | 60 | |
+| `verifyTimeoutMinutes` | 60 | a gate still running then is stopped and recorded red; time it waits for a slot counts |
 | `worktreeRoot` | `.claude/worktrees` | |
 | `models` | implementer, reviewer: opus; fixer, qa: sonnet | |
 | `agent`, `agentResume` | `claude -p … --permission-mode auto` | the implementer's argv; `{session}` in `agentResume` |

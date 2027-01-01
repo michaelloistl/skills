@@ -776,6 +776,15 @@ class Verify(Cli):
         (self.repo / "README").write_text("changed\n")
         self.assertEqual(self.ds("verify", "pr-7", self.repo, "--gate", GATE).returncode, 2)
 
+    def test_a_named_worktrees_gate_stops_at_the_minutes_its_own_config_sets(self):
+        wt = self.tmp / "pr-7"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", wt)
+        (wt / ".claude").mkdir()
+        (wt / ".claude" / "drive-spec.json").write_text(json.dumps({"verifyTimeoutMinutes": 0.005}))
+        r = self.ds("verify", "pr-7", wt, "--gate", "sleep 5")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("the gate ran past 0.005 minutes", r.stdout)
+
 
 class Review(Cli):
     def setUp(self):
